@@ -356,3 +356,95 @@ def test_dynamodb_client_has_deadlines(monkeypatch):
     assert main._BOTO_CONFIG.read_timeout <= 5
     assert main._BOTO_CONFIG.retries["max_attempts"] <= 3
     monkeypatch.setattr(main, "_TABLE", None)
+
+
+# ── Regression tests for the December 2026 audit ──────────────────────────────
+# Same rule as above: each one failed against the code before its fix.
+
+def test_a_crash_is_counted_as_a_500(monkeypatch):
+    """Audit F04. The availability SLO and the error-rate alerts read this counter.
+    A request that ended in an unhandled exception used to reach the client as a
+    500 and never reach the counter, so a buggy release looked healthy."""
+    import main
+    from fastapi.testclient import TestClient as _TestClient
+
+    def _crash():
+        raise KeyError("simulated programming bug")
+
+    main.app.add_api_route("/__test_crash__", _crash, methods=["GET"], include_in_schema=False)
+    try:
+        crash_client = _TestClient(main.app, raise_server_exceptions=False)
+        assert crash_client.get("/__test_crash__").status_code == 500
+        lines = client.get("/metrics").content.decode().splitlines()
+        counted = [l for l in lines if l.startswith("http_requests_total{")
+                   and 'endpoint="/__test_crash__"' in l and 'status_code="500"' in l]
+        assert counted, "the 500 the client received is missing from http_requests_total"
+    finally:
+        main.app.router.routes[:] = [r for r in main.app.router.routes
+                                     if getattr(r, "path", None) != "/__test_crash__"]
+
+
+def test_creating_an_existing_ship_is_refused_not_overwritten():
+    """Audit F11. POST used to replace an existing ship silently and say 'created'."""
+    payload = {"ship_id": "ship-dup", "name": "SS First", "status": "active", "cargo": "grain"}
+    assert client_follow.post("/api/v1/ships", json=payload).status_code == 200
+    again = dict(payload, name="SS Second")
+    assert client_follow.post("/api/v1/ships", json=again).status_code == 409
+    assert client_follow.get("/api/v1/ships/ship-dup").json()["name"] == "SS First"
+
+
+class _PagedTable:
+    """Three scan pages of two ships each, like a table larger than one 1 MB page."""
+    def __init__(self):
+        self.pages = [[{"ship_id": f"s{p}{i}", "status": "active"} for i in range(2)]
+                      for p in range(3)]
+
+    def scan(self, **kwargs):
+        page = kwargs.get("ExclusiveStartKey", {}).get("page", 0)
+        result = {"Items": list(self.pages[page])}
+        if page + 1 < len(self.pages):
+            result["LastEvaluatedKey"] = {"page": page + 1}
+        return result
+
+
+def test_a_list_cut_short_by_the_page_cap_says_so(monkeypatch):
+    """Audit F14. Hitting MAX_SCAN_PAGES used to return has_more=false although
+    more ships existed: a wrong answer returned as a success."""
+    import main
+    monkeypatch.setattr(main, "get_dynamodb_table", lambda: _PagedTable())
+    monkeypatch.setattr(main, "MAX_SCAN_PAGES", 2)
+    body = client.get("/api/v1/ships?limit=100").json()
+    assert body["truncated"] is True
+    assert body["has_more"] is True
+
+
+def test_a_complete_list_is_not_marked_truncated(monkeypatch):
+    import main
+    monkeypatch.setattr(main, "get_dynamodb_table", lambda: _PagedTable())
+    monkeypatch.setattr(main, "MAX_SCAN_PAGES", 10)
+    body = client.get("/api/v1/ships?limit=100").json()
+    assert body["truncated"] is False
+    assert body["has_more"] is False
+    assert body["total"] == 6
+
+
+def test_log_lines_carry_the_trace_id_of_the_current_span(monkeypatch):
+    """Audit F20. Grafana is configured to jump from a trace to its logs by trace
+    ID, but the log lines never contained one."""
+    import json as _json
+    import logging as _logging
+    from opentelemetry.sdk.trace import TracerProvider
+    from main import JSONFormatter
+
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)   # a real, local provider
+    tracer = TracerProvider().get_tracer("test")
+    record = _logging.LogRecord("secureship", _logging.INFO, "", 0, "request", None, None)
+
+    outside = _json.loads(JSONFormatter().format(record))
+    assert "trace_id" not in outside                 # no span, no invented id
+
+    with tracer.start_as_current_span("request") as span:
+        context = span.get_span_context()
+        inside = _json.loads(JSONFormatter().format(record))
+    assert inside["trace_id"] == format(context.trace_id, "032x")
+    assert inside["span_id"] == format(context.span_id, "016x")
