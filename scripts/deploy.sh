@@ -9,13 +9,18 @@
 #   ./deploy.sh                    # Deploy using images from ECR
 #   ./deploy.sh --local            # Build and deploy locally (no ECR)
 #   ./deploy.sh --rollback         # Roll back to previous version
+#
+# Tests: scripts/tests/test_deploy_rollback.sh runs this script against stub
+# docker, curl and aws commands and checks what a failed deploy leaves behind.
 
 # -o pipefail: without it, `aws ecr get-login-password | docker login ...` (below)
 # only reports docker login's exit code — a failed `aws` call with a working
 # `docker login` on empty stdin could slip through undetected. Not adding -u
 # (nounset) here: this script leans on bare $1 checks throughout, and retrofitting
 # that safely means auditing every reference, not a one-line change.
-set -eo pipefail
+# -E (errtrace): the ERR trap set when the deploy starts must also fire for a
+# command that fails inside a function.
+set -Eeo pipefail
 
 # The script rolls itself back by running itself with --rollback. Name the file by an
 # absolute path and run it through bash. "$0" was not enough: started as
@@ -31,6 +36,21 @@ APP_DIR="${APP_DIR:-/opt/observeops}"
 ECR_REGISTRY="${ECR_REGISTRY:-}"        # e.g. 123456789.dkr.ecr.ap-south-1.amazonaws.com
 AWS_REGION="${AWS_REGION:-ap-south-1}"
 DEPLOY_ENV="${DEPLOY_ENV:-production}"
+
+# State lives next to the checkout it describes. These paths were hardcoded to
+# /opt/observeops and /var/log/observeops, which also meant the script could only
+# ever be tried on the server. The production values are unchanged.
+ROLLBACK_FILE="${ROLLBACK_FILE:-$APP_DIR/.previous-version}"
+LAST_DEPLOY_FILE="${LAST_DEPLOY_FILE:-$APP_DIR/.last-registered-deploy}"
+DEPLOY_LOG_DIR="${DEPLOY_LOG_DIR:-/var/log/observeops}"
+AUTOPILOT_URL="${AUTOPILOT_URL:-http://localhost:8080}"
+
+# How long each wait may take and how often it polls. Production values; the
+# tests shorten them.
+POLL_INTERVAL="${POLL_INTERVAL:-5}"
+SECURESHIP_TIMEOUT="${SECURESHIP_TIMEOUT:-60}"
+RAG_TIMEOUT="${RAG_TIMEOUT:-180}"
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-60}"
 
 # Colors for output (makes it easier to read)
 RED='\033[0;31m'
@@ -53,6 +73,65 @@ set_env() {   # set_env KEY VALUE
     touch "$APP_DIR/.env"
     sed -i "/^$1=/d" "$APP_DIR/.env" 2>/dev/null || true
     printf '%s=%s\n' "$1" "$2" >> "$APP_DIR/.env"
+}
+
+# Wait until every URL answers 2xx, or the time runs out; name what is still down.
+wait_healthy() {   # wait_healthy <seconds> <url>...
+    local seconds=$1 deadline url pending
+    shift
+    deadline=$(( $(date +%s) + seconds ))
+    while :; do
+        pending=""
+        for url in "$@"; do
+            curl -sf -m 5 "$url" > /dev/null 2>&1 || pending="$pending $url"
+        done
+        [ -z "$pending" ] && return 0
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            log_error "Not healthy after ${seconds}s:${pending}"
+            return 1
+        fi
+        sleep "$POLL_INTERVAL"
+    done
+}
+
+# Tell the alert autopilot how a deploy ended. It feeds the DORA dashboard and the
+# model's deploy context. Only successes used to be reported, so the change failure
+# rate could never rise above 0% (audit F31). Never fatal.
+report_deploy_event() {   # report_deploy_event <success|failed|rolled_back>
+    local commit="${DEPLOY_COMMIT:-${IMAGE_TAG:-unknown}}"
+    curl -sf -m 10 -X POST "${AUTOPILOT_URL}/deploy-event" \
+        -H "Content-Type: application/json" \
+        -d "{\"commit\":\"${commit}\",\"deployer\":\"${DEPLOY_USER:-$(whoami)}\",\"status\":\"$1\",\"services\":[\"secureship\",\"statusservice\",\"ragservice\"]}" \
+        > /dev/null 2>&1 \
+        || log_warning "Could not record the deploy event ($1) with the alert autopilot"
+}
+
+# The one way out of a deploy that has started replacing containers (audit F07).
+# It used to be reached only from three hand-written health checks. Any other
+# failing command (`docker compose up` for StatusService, the nginx recreate)
+# ended the script under `set -e` with some containers on the new version, some on
+# the old, and no rollback. The ERR trap set below sends every failure here.
+DEPLOY_STARTED=0
+fail_deploy() {   # fail_deploy <reason>
+    trap - ERR
+    log_error "$1"
+    if [ "$DEPLOY_STARTED" != "1" ]; then
+        log_error "No container was changed yet; the running version is untouched."
+        exit 1
+    fi
+    if [ ! -f "$ROLLBACK_FILE" ]; then
+        report_deploy_event failed
+        log_error "No rollback version available. Manual intervention required."
+        exit 1
+    fi
+    log_warning "Initiating automatic rollback..."
+    if bash "$SELF" --rollback; then
+        report_deploy_event rolled_back
+        exit 1
+    fi
+    report_deploy_event failed
+    log_error "The rollback did not restore service. Manual intervention required."
+    exit 2
 }
 
 # ─── Pre-Deploy Checks ────────────────────────────────────────────────────────
@@ -118,7 +197,6 @@ fi
 #     had just failed, and the "rollback" redeployed it.
 #  2. Only when the running container is healthy. An image that is up but failing
 #     its health check is not a version worth returning to.
-ROLLBACK_FILE="/opt/observeops/.previous-version"
 if [ "$1" != "--rollback" ]; then
     CURRENT_IMAGE=$(docker inspect --format '{{.Config.Image}}' secureship 2>/dev/null || echo "")
     CURRENT_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' secureship 2>/dev/null || echo "none")
@@ -149,25 +227,44 @@ if [ "$1" == "--rollback" ]; then
     # inherited from the failed run's environment.
     export IMAGE_TAG="${PREVIOUS_IMAGE##*:}"
     export ECR_REGISTRY="${PREVIOUS_IMAGE%/secureship:*}"
+
+    # The configuration goes back too (audit F07). A rollback used to restore the
+    # images only and keep the new commit's docker-compose.yml, nginx.conf and
+    # scripts, so a release whose fault was in configuration was "rolled back" to
+    # the same fault. The image tag IS the short commit id the image was built
+    # from, so that commit's files are the ones that ran with it.
+    if git -C "$APP_DIR" rev-parse --verify --quiet "${IMAGE_TAG}^{commit}" > /dev/null 2>&1; then
+        if git -C "$APP_DIR" checkout --quiet --detach "$IMAGE_TAG"; then
+            log_info "Configuration restored to commit ${IMAGE_TAG}"
+        else
+            log_warning "Could not check out ${IMAGE_TAG} (local edits on this server?): images rolled back, configuration NOT"
+        fi
+    else
+        log_warning "Commit ${IMAGE_TAG} is not in ${APP_DIR}: images rolled back, configuration NOT"
+    fi
+
     # Record it, for the same reason a deploy does (see "Refresh .env" below): a
     # reboot must bring back the version we rolled back to, not the one that failed.
     set_env IMAGE_TAG "$IMAGE_TAG"
     set_env ECR_REGISTRY "$ECR_REGISTRY"
     # --no-deps for the same reason as the forward path below: without it compose
     # would also start the Loki it lists as a dependency, on the wrong host.
-    docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps secureship statusservice ragservice llm-alert-autopilot
+    docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps \
+        secureship statusservice ragservice otel-collector llm-alert-autopilot alloy node-exporter
+    docker compose -f "$APP_DIR/docker-compose.yml" up -d --force-recreate nginx
 
-    log_info "Rollback issued. Verifying..."
-    for _ in $(seq 1 12); do
-        if curl -sf http://localhost:8001/health > /dev/null 2>&1; then
-            log_info "Rollback verified — SecureShip is healthy on $PREVIOUS_IMAGE ✓"
-            exit 0
-        fi
-        sleep 5
-    done
+    # Every service, not only SecureShip. A rollback that left RAGService or nginx
+    # down used to report "Rollback verified" because only SecureShip was asked.
+    log_info "Rollback issued. Verifying every service..."
+    if wait_healthy "$RAG_TIMEOUT" \
+        http://localhost:8001/health http://localhost:8002/health http://localhost:8003/health \
+        http://localhost:8080/health http://localhost/nginx-health; then
+        log_info "Rollback verified — every service is healthy on $PREVIOUS_IMAGE ✓"
+        exit 0
+    fi
     # A rollback that did not restore service must not report success: the caller
     # (CI, or the failed deploy above) needs a non-zero exit to know a human is needed.
-    log_error "Rollback verification failed after 60s. Manual intervention required."
+    log_error "Rollback verification failed. Manual intervention required."
     exit 2
 fi
 
@@ -246,42 +343,29 @@ else
     log_warning "Obs server IP not found — Grafana/Prometheus proxy, traces and log shipping will not work"
 fi
 
+DEPLOY_COMMIT="${IMAGE_TAG:-$(git -C "${APP_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown")}"
+DEPLOY_USER="${DEPLOY_USER:-$(whoami)}"
+
 # ─── Deploy ───────────────────────────────────────────────────────────────────
 log_info "Deploying services..."
 
-# Rolling deployment: update one service at a time
-# This keeps the platform partially available during deployment
-# (true zero-downtime requires multiple instances, but this minimizes impact)
+# From the first container change on, any failing command rolls back.
+trap 'fail_deploy "A deploy step failed (exit $?, line $LINENO)"' ERR
+DEPLOY_STARTED=1
+
+# Services are replaced one at a time on this single host. That keeps the rest of
+# the platform up while one service restarts, but it is sequential replacement,
+# not a rolling deployment: each service is briefly unavailable while its
+# container is recreated. Zero downtime needs more than one instance per service.
 
 log_info "Deploying SecureShip..."
 docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps secureship
 
 # Wait for SecureShip to be healthy before deploying StatusService
 log_info "Waiting for SecureShip to be healthy..."
-RETRIES=0
-MAX_RETRIES=12  # 12 * 5 seconds = 60 second timeout
-
-while [ $RETRIES -lt $MAX_RETRIES ]; do
-    if curl -sf http://localhost:8001/health > /dev/null 2>&1; then
-        log_info "SecureShip is healthy ✓"
-        break
-    fi
-    RETRIES=$((RETRIES + 1))
-    log_warning "Health check failed ($RETRIES/$MAX_RETRIES), waiting..."
-    sleep 5
-done
-
-if [ $RETRIES -eq $MAX_RETRIES ]; then
-    log_error "SecureShip failed to become healthy after 60 seconds"
-    log_warning "Initiating automatic rollback..."
-
-    if [ -f "$ROLLBACK_FILE" ]; then
-        bash "$SELF" --rollback || { log_error "The rollback did not restore service. Manual intervention required."; exit 2; }
-    else
-        log_error "No rollback version available. Manual intervention required."
-    fi
-    exit 1
-fi
+wait_healthy "$SECURESHIP_TIMEOUT" http://localhost:8001/health \
+    || fail_deploy "SecureShip failed to become healthy after ${SECURESHIP_TIMEOUT} seconds"
+log_info "SecureShip is healthy ✓"
 
 log_info "Deploying StatusService..."
 docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps statusservice
@@ -296,33 +380,9 @@ docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps ragservice
 # legitimate start does not catch failures, it manufactures them, and here the
 # "failure" would trigger a rollback of a perfectly good deploy.
 log_info "Waiting for RAGService to be healthy..."
-RAG_RETRIES=0
-RAG_MAX_RETRIES=36
-RAG_HEALTHY=false
-while [ $RAG_RETRIES -lt $RAG_MAX_RETRIES ]; do
-    if curl -sf http://localhost:8003/health > /dev/null 2>&1; then
-        log_info "RAGService is healthy ✓"
-        RAG_HEALTHY=true
-        break
-    fi
-    RAG_RETRIES=$((RAG_RETRIES + 1))
-    log_warning "Health check failed ($RAG_RETRIES/$RAG_MAX_RETRIES), waiting..."
-    sleep 5
-done
-
-# Unlike SecureShip above, a stuck RAGService used to fall through silently here
-# and the deploy would carry on as if nothing were wrong — the only thing that
-# eventually caught it was the much coarser smoke-test block at the end.
-if [ "$RAG_HEALTHY" = false ]; then
-    log_error "RAGService failed to become healthy after 180 seconds"
-    log_warning "Initiating automatic rollback..."
-    if [ -f "$ROLLBACK_FILE" ]; then
-        bash "$SELF" --rollback || { log_error "The rollback did not restore service. Manual intervention required."; exit 2; }
-    else
-        log_error "No rollback version available. Manual intervention required."
-    fi
-    exit 1
-fi
+wait_healthy "$RAG_TIMEOUT" http://localhost:8003/health \
+    || fail_deploy "RAGService failed to become healthy after ${RAG_TIMEOUT} seconds"
+log_info "RAGService is healthy ✓"
 
 # The knowledge base is not loaded from here. RAGService builds its index from
 # docs/runbooks (mounted into the container) every time it starts, so there is
@@ -346,14 +406,7 @@ KB_DOCS="${KB_STATE##* }"
 if [ "$KB_SOURCE" = "runbooks" ] && [ "${KB_DOCS:-0}" -gt 0 ] 2>/dev/null; then
     log_info "RAGService knowledge base: ${KB_DOCS} chunks built from docs/runbooks ✓"
 else
-    log_error "RAGService knowledge base is '${KB_SOURCE}' with ${KB_DOCS} chunks; expected the runbooks"
-    log_warning "Initiating automatic rollback..."
-    if [ -f "$ROLLBACK_FILE" ]; then
-        bash "$SELF" --rollback || { log_error "The rollback did not restore service. Manual intervention required."; exit 2; }
-    else
-        log_error "No rollback version available. Manual intervention required."
-    fi
-    exit 1
+    fail_deploy "RAGService knowledge base is '${KB_SOURCE}' with ${KB_DOCS} chunks; expected the runbooks"
 fi
 
 log_info "Starting app-server-only monitoring services..."
@@ -377,7 +430,7 @@ docker compose -f "$APP_DIR/docker-compose.yml" up -d --no-deps otel-collector l
 # last so that the first request it accepts lands on containers already running
 # the new image.
 log_info "Starting nginx..."
-# --force-recreate: `git pull` replaces nginx.conf with a new inode, and a bind
+# --force-recreate: a checkout replaces nginx.conf with a new inode, and a bind
 # mount keeps pointing at the old one, so a plain `up -d` could leave nginx
 # serving the previous config.
 docker compose -f "$APP_DIR/docker-compose.yml" up -d --force-recreate nginx
@@ -386,45 +439,32 @@ docker compose -f "$APP_DIR/docker-compose.yml" up -d --force-recreate nginx
 # Smoke tests verify the deployment didn't break basic functionality.
 # "Smoke test" name comes from electronics: power it on, does it smoke? No? Good.
 log_info "Running smoke tests..."
-sleep 5
 
 SMOKE_TESTS_PASSED=true
 
-check_endpoint() {
-    local url=$1
-    local name=$2
-    local waited=0
-    # A container that was just recreated needs a few seconds before it answers. Poll
-    # rather than make one request after a fixed sleep: that race failed a real deploy
-    # on 7 Oct 2026 (the alert autopilot was still starting) and rolled back a healthy
-    # release. Give up after 60 s, and say so.
-    until curl -sf "$url" > /dev/null 2>&1; do
-        if [ "$waited" -ge 60 ]; then
-            log_error "✗ $name is NOT responding at $url after ${waited}s"
-            SMOKE_TESTS_PASSED=false
-            return
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-    if [ "$waited" -gt 0 ]; then
-        log_info "✓ $name is responding (after ${waited}s)"
+# A container that was just recreated needs a few seconds before it answers. Each
+# check polls rather than making one request after a fixed sleep: that race failed
+# a real deploy on 7 Oct 2026 (the alert autopilot was still starting).
+smoke() {   # smoke <url> <name>
+    if wait_healthy "$SMOKE_TIMEOUT" "$1"; then
+        log_info "✓ $2 is responding"
     else
-        log_info "✓ $name is responding"
+        log_error "✗ $2 is NOT responding at $1 after ${SMOKE_TIMEOUT}s"
+        SMOKE_TESTS_PASSED=false
     fi
 }
 
-check_endpoint "http://localhost/health"          "SecureShip (via Nginx)"
-check_endpoint "http://localhost:8001/health"     "SecureShip (direct)"
-check_endpoint "http://localhost:8002/health"     "StatusService"
-check_endpoint "http://localhost:8003/health"     "RAGService"
-check_endpoint "http://localhost:8080/health"     "LLM Alert Autopilot"
+smoke "http://localhost/health"          "SecureShip (via Nginx)"
+smoke "http://localhost:8001/health"     "SecureShip (direct)"
+smoke "http://localhost:8002/health"     "StatusService"
+smoke "http://localhost:8003/health"     "RAGService"
+smoke "http://localhost:8080/health"     "LLM Alert Autopilot"
 
 # The five checks above prove five processes answer. The next three prove the
 # service works: /ready fails unless DynamoDB is reachable, the authenticated call
 # exercises auth and the datastore end to end, and the unauthenticated call must be
 # REFUSED — a deploy that quietly came up with auth disabled is a failed deploy.
-check_endpoint "http://localhost:8001/ready"      "SecureShip readiness (datastore reachable)"
+smoke "http://localhost:8001/ready"      "SecureShip readiness (datastore reachable)"
 
 # `|| true`: under `set -eo pipefail` a grep that matches nothing fails the whole
 # assignment and would end the script right here, without a word.
@@ -448,10 +488,11 @@ else
 fi
 
 if [ "$SMOKE_TESTS_PASSED" = false ]; then
-    log_error "Smoke tests failed! Initiating rollback..."
-    bash "$SELF" --rollback || { log_error "The rollback did not restore service. Manual intervention required."; exit 2; }
-    exit 1
+    fail_deploy "Smoke tests failed!"
 fi
+
+# The deploy is done; a failure from here on is not a reason to roll back.
+trap - ERR
 
 # ─── Deployment Complete ──────────────────────────────────────────────────────
 echo ""
@@ -473,25 +514,15 @@ echo ""
 # ─── Register deployment with LLM Alert Autopilot (DORA + LLM context) ───────
 # This is what makes the LLM say "this alert started 8 minutes after commit X."
 # Without this, the on-call has to manually correlate alert time with git log.
-DEPLOY_COMMIT="${IMAGE_TAG:-$(git -C "${APP_DIR:-/opt/observeops}" rev-parse --short HEAD 2>/dev/null || echo "unknown")}"
-DEPLOY_USER="${DEPLOY_USER:-$(whoami)}"
-
+#
 # Neither the deploy-event endpoint nor the Grafana annotation API dedupe on their
 # own — a CI retry re-running this script for the same commit would otherwise
 # double-count DORA's deployment-frequency metric and leave a duplicate marker
 # line on every dashboard. Guard on a local marker instead.
-LAST_DEPLOY_FILE="/opt/observeops/.last-registered-deploy"
 if [ -f "$LAST_DEPLOY_FILE" ] && [ "$(cat "$LAST_DEPLOY_FILE")" = "$DEPLOY_COMMIT" ]; then
     log_info "Deploy event for commit ${DEPLOY_COMMIT} already registered — skipping duplicate DORA event and annotation"
 else
-    curl -sf -X POST http://localhost:8080/deploy-event \
-        -H "Content-Type: application/json" \
-        -d "{
-            \"commit\":   \"${DEPLOY_COMMIT}\",
-            \"deployer\": \"${DEPLOY_USER}\",
-            \"status\":   \"success\",
-            \"services\": [\"secureship\", \"statusservice\", \"ragservice\"]
-        }" > /dev/null 2>&1 || true  # non-fatal — monitoring shouldn't block deploy
+    report_deploy_event success
 
     # ─── Grafana deployment annotation ───────────────────────────────────────
     # A vertical marker on every dashboard at the moment of the deploy, so "did
@@ -519,6 +550,6 @@ fi
 
 # Log deployment event locally as backup — always, even on a skipped duplicate,
 # since this is a local audit trail, not a metric that gets corrupted by re-runs.
-mkdir -p /var/log/observeops
+mkdir -p "$DEPLOY_LOG_DIR"
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) DEPLOY SUCCESS commit=${DEPLOY_COMMIT} deployer=${DEPLOY_USER}" \
-    >> /var/log/observeops/deployments.log
+    >> "$DEPLOY_LOG_DIR/deployments.log"
