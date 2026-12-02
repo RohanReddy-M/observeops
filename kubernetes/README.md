@@ -1,6 +1,11 @@
 # ObserveOps — Kubernetes
 
-Production-ready Kubernetes manifests for ObserveOps. Runs locally with `kind` for free; production-ready for EKS.
+Kubernetes manifests for ObserveOps: **a draft, not a production deployment.** They have never run on EKS
+(the cluster definition in `eks/` has never been created). Running them on local clusters in October 2026
+exposed faults (a missing API key that crash-looped SecureShip, a ServiceAccount defined only for EKS, an
+Argo CD application that managed nothing), fixed in December 2026 but not yet re-run on a cluster. A known
+gap remains: the ALB forwards `/ai/query` unchanged and RAGService serves `/query` (see `ingress/ingress.yaml`).
+The production path today is EC2 with Docker Compose (the repository README).
 
 ## Architecture
 

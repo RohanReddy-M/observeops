@@ -18,11 +18,16 @@ spec:
   # Requires AWS Load Balancer Controller installed on the EKS cluster
   ingressClassName: alb
   rules:
-    - host: secureship.click
-      http:
+    # No host: the rule matches the load balancer's own address. It named
+    # secureship.click, a domain that expired on 1 Oct 2026.
+    - http:
         paths:
           # AI/RAG endpoints — LLM calls can take 5-30s so these must
-          # hit ragservice directly, not the main API
+          # hit ragservice directly, not the main API.
+          # KNOWN GAP: the ALB forwards the path unchanged, so RAGService receives
+          # /ai/query while it serves /query. On EC2, nginx strips the /ai prefix;
+          # the AWS Load Balancer Controller cannot rewrite paths. Fix before use:
+          # serve the /ai prefix in RAGService, or put nginx in front.
           - path: /ai/
             pathType: Prefix
             backend:

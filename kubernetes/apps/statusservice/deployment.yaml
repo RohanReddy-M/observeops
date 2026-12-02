@@ -29,10 +29,14 @@ spec:
       # so both of its replicas could land on the same node with nothing
       # protecting against a single node failure taking the "2 replica" service
       # down entirely.
+      # Per-ReplicaSet spread and tainted nodes ignored, for the reasons given in
+      # apps/secureship/deployment.yaml: without them a rolling update could hang.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: ["pod-template-hash"]
           labelSelector:
             matchLabels:
               app: statusservice
