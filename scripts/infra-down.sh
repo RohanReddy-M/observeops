@@ -74,27 +74,61 @@ fi
 
 echo ""
 echo "==> Checking that nothing which bills by the hour is left in ${REGION}..."
+# Three outcomes per check, kept apart: a number above zero (something is left),
+# zero, and "could not check". This used to pass each AWS call's output through
+# $(...) as an argument, where a failed call (expired credentials, no network)
+# does not stop the script under `set -e`, and its empty output was read as zero.
+# Every check then printed "ok", the script said "Down", exited 0, and anything
+# still running went on billing (audit F05).
 LEFT=0
-check() {   # check <label> <count>
-    if [ "$2" != "0" ] && [ -n "$2" ] && [ "$2" != "None" ]; then
-        echo "    !! ${1}: ${2} still present"; LEFT=1
+UNKNOWN=0
+ERRFILE="$(mktemp)"
+trap 'rm -f "$ERRFILE"' EXIT
+check() {   # check <label> <aws arguments...>
+    local label=$1 out
+    shift
+    if ! out=$(aws "$@" 2>"$ERRFILE"); then
+        echo "    ?? ${label}: could not check ($(tail -n 1 "$ERRFILE"))"
+        UNKNOWN=1
+        return 0
+    fi
+    out=$(tr -d '[:space:]' <<<"$out")
+    if ! [[ "$out" =~ ^[0-9]+$ ]]; then
+        echo "    ?? ${label}: unexpected answer '${out}'"
+        UNKNOWN=1
+    elif [ "$out" -gt 0 ]; then
+        echo "    !! ${label}: ${out} still present"
+        LEFT=1
     else
-        echo "    ok  ${1}: none"
+        echo "    ok  ${label}: none"
     fi
 }
-check "EC2 instances"     "$(aws ec2 describe-instances --filters 'Name=instance-state-name,Values=pending,running,stopping,stopped' --query 'length(Reservations[].Instances[])' --output text)"
-check "NAT gateways"      "$(aws ec2 describe-nat-gateways --filter 'Name=state,Values=pending,available,deleting' --query 'length(NatGateways)' --output text)"
-check "Load balancers"    "$(aws elbv2 describe-load-balancers --query 'length(LoadBalancers)' --output text)"
-check "Elastic IPs"       "$(aws ec2 describe-addresses --query 'length(Addresses)' --output text)"
-check "EBS volumes"       "$(aws ec2 describe-volumes --query 'length(Volumes)' --output text)"
-check "Non-default VPCs"  "$(aws ec2 describe-vpcs --query 'length(Vpcs[?IsDefault==`false`])' --output text)"
-check "ECR repositories"  "$(aws ecr describe-repositories --query 'length(repositories)' --output text)"
-check "Lambda functions"  "$(aws lambda list-functions --query 'length(Functions[?starts_with(FunctionName, `observeops`)])' --output text)"
-check "Project log groups" "$(aws logs describe-log-groups --log-group-name-prefix /aws/lambda/observeops --query 'length(logGroups)' --output text)"
+check "EC2 instances"      ec2 describe-instances --filters 'Name=instance-state-name,Values=pending,running,stopping,stopped' --query 'length(Reservations[].Instances[])' --output text
+check "NAT gateways"       ec2 describe-nat-gateways --filter 'Name=state,Values=pending,available,deleting' --query 'length(NatGateways)' --output text
+check "Load balancers"     elbv2 describe-load-balancers --query 'length(LoadBalancers)' --output text
+check "Elastic IPs"        ec2 describe-addresses --query 'length(Addresses)' --output text
+check "EBS volumes"        ec2 describe-volumes --query 'length(Volumes)' --output text
+check "Non-default VPCs"   ec2 describe-vpcs --query 'length(Vpcs[?IsDefault==`false`])' --output text
+check "ECR repositories"   ecr describe-repositories --query 'length(repositories)' --output text
+check "Lambda functions"   lambda list-functions --query 'length(Functions[?starts_with(FunctionName, `observeops`)])' --output text
+check "Project log groups" logs describe-log-groups --log-group-name-prefix /aws/lambda/observeops --query 'length(logGroups)' --output text
 
 if [ "$LEFT" = "1" ]; then
     echo ""
     echo "==> Something is still present. Look at it in the console before assuming billing has stopped."
+    exit 1
+fi
+if [ "$UNKNOWN" = "1" ]; then
+    echo ""
+    echo "==> Could not confirm the teardown: at least one check did not get an answer."
+    echo "    Do not assume billing has stopped. Fix the credentials or network, then re-run."
+    exit 1
+fi
+if [ "$DESTROY_OK" = "0" ]; then
+    echo ""
+    echo "==> Nothing that bills by the hour was found, but terraform destroy failed, so the"
+    echo "    state may still list resources (and this sweep covers ${REGION} only). Re-run:"
+    echo "    bash scripts/infra-down.sh --yes"
     exit 1
 fi
 echo ""

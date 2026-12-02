@@ -151,6 +151,17 @@ scrape_configs:
           service: 'alloy'
           host: 'app-server'
 
+  # ─── OpenTelemetry Collector (app server) ───────────────────────────────────
+  # It forwards every trace to Tempo. It was not scraped, so a collector that was
+  # refusing or failing to export spans looked exactly like a quiet one (audit
+  # F26). Its telemetry endpoint is configured in monitoring/otel/otel-collector.yaml.
+  - job_name: 'otel-collector'
+    static_configs:
+      - targets: ['app-server:8888']
+        labels:
+          service: 'otel-collector'
+          host: 'app-server'
+
   # ─── AlertManager ───────────────────────────────────────────────────────────
   - job_name: 'alertmanager'
     static_configs:

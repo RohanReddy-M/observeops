@@ -41,6 +41,14 @@ updates:
     groups:
       python-minor-and-patch:
         update-types: ["minor", "patch"]
+    # numpy 2.5 requires Python 3.12, and every image and the CI runner use 3.11:
+    # the grouped update of 1 Dec 2026 (PR #61) could not even install. Hold numpy
+    # below 2.5 until the services move to Python 3.12, then delete this rule.
+    # Moving the runtime is a deliberate change (four Dockerfiles, CI, a rebuild
+    # and a test run), not something a dependency bot should do as a side effect.
+    ignore:
+      - dependency-name: "numpy"
+        versions: [">=2.5"]
 
   # ── Base images in the four Dockerfiles ───────────────────────────────────
   - package-ecosystem: "docker"

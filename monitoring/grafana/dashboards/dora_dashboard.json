@@ -1,7 +1,7 @@
 {
   "title": "ObserveOps — DORA Metrics",
   "uid": "observeops-dora",
-  "description": "Deployment frequency, MTTR, and change failure rate. These are the four metrics Google uses to measure engineering team performance.",
+  "description": "Three of the four DORA metrics, as far as this project can measure them: deployment frequency, change failure rate (deploys that failed or rolled back), and alert duration as a proxy for time to restore. Lead time for changes is not measured.",
   "tags": ["observeops", "dora", "engineering"],
   "schemaVersion": 39,
   "version": 1,
@@ -183,7 +183,7 @@
 
     {
       "id": 300,
-      "title": "Recovery Metrics (MTTR)",
+      "title": "Recovery: alert duration (a proxy for MTTR)",
       "type": "row",
       "gridPos": { "x": 0, "y": 16, "w": 24, "h": 1 },
       "collapsed": false
@@ -191,7 +191,7 @@
 
     {
       "id": 6,
-      "title": "MTTR — Median (p50)",
+      "title": "Alert Duration — Median (p50)",
       "description": "Mean Time To Recovery — how long from alert firing to alert resolving. Elite teams: under 1 hour. Calculated from AlertManager resolved-alert timestamps.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 17, "w": 6, "h": 5 },
@@ -223,7 +223,7 @@
 
     {
       "id": 7,
-      "title": "MTTR — p95 (worst 5%)",
+      "title": "Alert Duration — p95 (worst 5%)",
       "description": "95th percentile recovery time. This is your worst-case incident recovery time — the long tail that impacts user trust most.",
       "type": "stat",
       "gridPos": { "x": 6, "y": 17, "w": 6, "h": 5 },
@@ -260,7 +260,7 @@
       "gridPos": { "x": 12, "y": 17, "w": 6, "h": 5 },
       "targets": [{
         "datasource": { "type": "prometheus" },
-        "expr": "increase(autopilot_alerts_received_total{status='firing'}[30d])",
+        "expr": "sum(increase(autopilot_alerts_received_total{status=\"firing\"}[30d]))",
         "legendFormat": "Alerts Fired (30d)"
       }],
       "options": {
@@ -292,7 +292,7 @@
       "gridPos": { "x": 18, "y": 17, "w": 6, "h": 5 },
       "targets": [{
         "datasource": { "type": "prometheus" },
-        "expr": "rate(autopilot_alerts_diagnosed_total[7d]) / rate(autopilot_alerts_received_total{status='firing'}[7d]) * 100",
+        "expr": "sum(increase(autopilot_alerts_diagnosed_total[7d])) / sum(increase(autopilot_alerts_received_total{status=\"firing\"}[7d])) * 100",
         "legendFormat": "Diagnosis Success %"
       }],
       "options": {
@@ -318,20 +318,20 @@
 
     {
       "id": 10,
-      "title": "MTTR Distribution Over Time",
-      "description": "Recovery time trend. Rising p95 = incidents are getting harder to resolve. Flat or falling = operational improvements are working.",
+      "title": "Alert Duration Over Time",
+      "description": "Time from an alert firing to it resolving, which includes the rule's `for:` delay and evaluation lag: a proxy for time to restore, not a measurement of when users were served again. Recovery time trend. Rising p95 = incidents are getting harder to resolve. Flat or falling = operational improvements are working.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 22, "w": 24, "h": 7 },
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.50, rate(alert_mttr_seconds_bucket[7d]))",
-          "legendFormat": "MTTR p50"
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(alert_mttr_seconds_bucket[7d])))",
+          "legendFormat": "Alert duration p50"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.95, rate(alert_mttr_seconds_bucket[7d]))",
-          "legendFormat": "MTTR p95"
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(alert_mttr_seconds_bucket[7d])))",
+          "legendFormat": "Alert duration p95"
         },
         {
           "datasource": { "type": "prometheus" },
@@ -357,6 +357,38 @@
             ]
           }
         ]
+      }
+    },
+
+    {
+      "id": 11,
+      "title": "Change Failure Rate (30d)",
+      "description": "Share of deployments that failed or were rolled back. deploy.sh reports every outcome; until December 2026 it reported only successes, so this rate could never rise above 0%. 'or vector(0)' makes no failures read 0% rather than no data; no deployments at all still reads no data.",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 29, "w": 8, "h": 5 },
+      "targets": [{
+        "datasource": { "type": "prometheus" },
+        "expr": "(sum(increase(deployments_total{status!=\"success\"}[30d])) or vector(0)) / sum(increase(deployments_total[30d])) * 100",
+        "legendFormat": "Change failure %"
+      }],
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 15 },
+              { "color": "red", "value": 30 }
+            ]
+          }
+        }
       }
     }
 

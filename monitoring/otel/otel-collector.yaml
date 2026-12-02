@@ -14,21 +14,40 @@ processors:
   batch:
     timeout: 1s
     send_batch_size: 1024
+  # The limiter must sit below the container's own memory cap (128M in
+  # docker-compose.yml). It was 256 MiB, above the cap, so the kernel killed the
+  # collector before the limiter could refuse data, and traces vanished with
+  # nothing to say so (audit F28). 100 MiB hard limit, refusals start 20 MiB
+  # earlier, leaving headroom for the Go runtime under the 128M cap.
   memory_limiter:
-    limit_mib: 256
     check_interval: 1s
+    limit_mib: 100
+    spike_limit_mib: 20
 
 exporters:
   otlp:
-    # Placeholder replaced at deploy time with the obs server private IP.
-    # Tempo runs on the obs server; otel-collector runs on the app server.
-    # Container name 'tempo' does not resolve across Docker hosts.
+    # "obs-server" is mapped to the observability server's private IP by
+    # docker-compose.yml (extra_hosts). Tempo runs there; this collector runs on
+    # the app server, and container names do not resolve across Docker hosts.
     endpoint: obs-server:4317
     tls:
       insecure: true
 
 service:
   extensions: [health_check]
+  # The collector's own metrics (spans received, refused, sent, failed), served
+  # for Prometheus on :8888. Without them a collector that drops everything looks
+  # exactly like an idle one (audit F26). Bound to 0.0.0.0 so the published port
+  # and the obs server's scrape can reach it; the security group admits only the
+  # observability server.
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
   pipelines:
     traces:
       receivers: [otlp]

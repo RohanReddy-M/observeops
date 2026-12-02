@@ -17,20 +17,30 @@ groups:
 
       # ── SecureShip: availability ─────────────────────────────────────────────
       # "Good request" = any non-5xx response (4xx is bad client, not our fault)
+      #
+      # Only user requests count. /health, /ready and /metrics are called all the
+      # time by Docker, the deploy and Prometheus itself; counted as traffic, they
+      # diluted real failures (10% of user requests failing read as under 1%) and
+      # kept the SLO green while users were hurt (audit F09). Excluded on both
+      # sides of every ratio below. The cost: with very little user traffic the
+      # ratio swings more, which is the honest picture of a service with few users.
+      # (A crash that never reached the counter is fixed in the service: F04.)
 
       - record: slo:secureship_availability:ratio_rate5m
         expr: |
-          sum(rate(http_requests_total{job="secureship",status_code!~"5.."}[5m]))
+          sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics",status_code!~"5.."}[5m]))
           /
-          sum(rate(http_requests_total{job="secureship"}[5m]))
+          sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics"}[5m]))
 
       # 30-day window for error budget calculation
       # WARNING: this is expensive at high cardinality — acceptable on t3.micro
+      # Note: on AWS the stack is torn down between demonstrations and Prometheus's
+      # data goes with it, so this window has never held 30 days of data (audit F33).
       - record: slo:secureship_availability:ratio_rate30d
         expr: |
-          sum(rate(http_requests_total{job="secureship",status_code!~"5.."}[30d]))
+          sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics",status_code!~"5.."}[30d]))
           /
-          sum(rate(http_requests_total{job="secureship"}[30d]))
+          sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics"}[30d]))
 
       # ── SecureShip: error budget remaining (%) ───────────────────────────────
       # SLO = 99.5%  →  error budget = 0.5% = 0.005
@@ -46,7 +56,7 @@ groups:
       - record: slo:secureship_p99_latency:seconds_rate5m
         expr: |
           histogram_quantile(0.99,
-            sum(rate(http_request_duration_seconds_bucket{job="secureship"}[5m]))
+            sum(rate(http_request_duration_seconds_bucket{job="secureship",endpoint!~"/health|/ready|/metrics"}[5m]))
             by (le)
           )
 
@@ -60,14 +70,14 @@ groups:
       # Burn rate = 6   → 6h window threshold (ticket urgently, ~5 days to exhaustion).
       - record: slo:secureship_availability:burn_rate1h
         expr: |
-          (1 - sum(rate(http_requests_total{job="secureship",status_code!~"5.."}[1h]))
-               / sum(rate(http_requests_total{job="secureship"}[1h])))
+          (1 - sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics",status_code!~"5.."}[1h]))
+               / sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics"}[1h])))
           / 0.005
 
       - record: slo:secureship_availability:burn_rate6h
         expr: |
-          (1 - sum(rate(http_requests_total{job="secureship",status_code!~"5.."}[6h]))
-               / sum(rate(http_requests_total{job="secureship"}[6h])))
+          (1 - sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics",status_code!~"5.."}[6h]))
+               / sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics"}[6h])))
           / 0.005
 
       # ── RAGService: query success rate ───────────────────────────────────────

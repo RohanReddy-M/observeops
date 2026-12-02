@@ -31,10 +31,17 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+      # matchLabelKeys: the spread is counted per ReplicaSet. Counted across old
+      # and new pods together, a rolling update with maxSurge 1 on two nodes had
+      # nowhere legal to put the surge pod and hung. nodeTaintsPolicy: nodes this
+      # pod cannot run on (the tainted ai-nodes) no longer count as places to
+      # spread to. Both found in the Career Kit's cluster labs, October 2026.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: ["pod-template-hash"]
           labelSelector:
             matchLabels:
               app: secureship
@@ -81,6 +88,15 @@ spec:
               value: "8001"
             - name: DYNAMODB_TABLE
               value: "observeops-ships"
+            # With a table configured the service refuses to start without a key
+            # (auth fails closed). The manifest set the table and no key, so every
+            # pod crash-looped (found running these manifests on a local cluster,
+            # October 2026). kubernetes/bootstrap.sh puts the key in this Secret.
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: observeops-secrets
+                  key: SECURESHIP_API_KEY
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               valueFrom:
                 configMapKeyRef:

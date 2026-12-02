@@ -199,6 +199,17 @@ resource "aws_instance" "app" {
     project_name = var.project_name
     aws_region   = var.aws_region
   })
+  # A boot script only runs on first boot. Without this, an edit to it was applied
+  # "in place": the instance restarted and the new script never ran (audit F22).
+  user_data_replace_on_change = true
+
+  # The AMI is looked up as "most recent Ubuntu 22.04", so every new Canonical
+  # image would plan to replace this server on the next apply, mid-demonstration.
+  # The stack is rebuilt from scratch for each use, which is when it picks up the
+  # newest image; between rebuilds the AMI is left alone.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 
   # user_data reads the API key from SSM at first boot. Without this the instance
   # could boot before the parameter exists, start secureship with no key, and have
@@ -244,6 +255,12 @@ resource "aws_instance" "observability" {
     aws_region      = var.aws_region
     public_base_url = var.public_base_url
   })
+  # Same reasons as the app server above (audit F22).
+  user_data_replace_on_change = true
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
 
   depends_on = [aws_ssm_parameter.grafana_admin_password, aws_iam_role_policy.obs]
 

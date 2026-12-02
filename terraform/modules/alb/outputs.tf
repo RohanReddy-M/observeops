@@ -13,6 +13,16 @@ output "target_group_arn" {
   value       = aws_lb_target_group.app.arn
 }
 
+output "alb_arn_suffix" {
+  description = "The part of the ALB ARN that CloudWatch uses as the LoadBalancer dimension"
+  value       = aws_lb.main.arn_suffix
+}
+
+output "target_group_arn_suffix" {
+  description = "The part of the target group ARN that CloudWatch uses as the TargetGroup dimension"
+  value       = aws_lb_target_group.app.arn_suffix
+}
+
 output "route53_name_servers" {
   description = "NS records for the hosted zone (empty when no domain is configured). They must be set at the domain registrar whenever the zone is created."
   value       = flatten(aws_route53_zone.main[*].name_servers)

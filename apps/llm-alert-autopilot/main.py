@@ -4,8 +4,8 @@ LLM Alert Autopilot
 Receives AlertManager webhooks. For each firing alert:
   1. Fetches recent deploy history (so LLM knows if this correlates with a deploy)
   2. Queries Loki for recent error logs from the affected service
-  3. Sends (alert + deploy context + logs) to Groq LLM for diagnosis
-  4. Posts diagnosis + suggested fix to Slack
+  3. Sends (alert + deploy context + logs) to a hosted model for a hypothesis
+  4. Posts the hypothesis, labelled unverified, and one read-only next check to Slack
 
 Also tracks DORA metrics:
   - deployments_total: incremented by deploy.sh via POST /deploy-event
@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -36,7 +37,7 @@ import urllib.error
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, Request, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, Request, HTTPException, Response
 from fastapi.responses import JSONResponse
 from groq import Groq
 from timeutil import parse_rfc3339
@@ -203,31 +204,49 @@ def _service_from_alert(labels: dict) -> str:
 
 # ─── LLM Diagnosis ────────────────────────────────────────────────────────────
 
+# What the model is asked for. It used to be asked for the ROOT CAUSE and a shell
+# FIX, which went to Slack as an answer, even when it had seen no log line at all
+# (audit F34). A model that cannot run commands can only offer a hypothesis, and a
+# responder under pressure should get one safe way to test it, not a command that
+# changes the system.
 SYSTEM_PROMPT = """You are an SRE on-call assistant for ObserveOps.
-You receive an alert, recent deployment history, and recent error logs.
+You receive an alert, recent deployment history and recent error logs. You cannot
+run commands or see anything else, so what you write is a hypothesis for a human
+to check.
 
-Your job: diagnose the ROOT CAUSE in 2-3 sentences, then give ONE specific shell command.
+Write exactly:
+HYPOTHESIS: <the most likely cause in 2-3 sentences. Say what it rests on: a quoted
+log line, the time of a deploy, or only the alert text.>
+NEXT CHECK: <one read-only command that would confirm or rule out the hypothesis on
+the Docker Compose app server, such as docker ps, docker logs, docker inspect, curl,
+df or free. Never a command that restarts, stops, removes or changes anything.>
 
 Rules:
-- Check the deploy history first. If an alert started after a recent deploy, say so explicitly.
-- Reference actual log content if present (OOM kill = exit code 137, specific exceptions, etc.)
-- The fix command must work with Docker Compose on EC2 (not Kubernetes, not systemctl).
-- Prefer investigation commands over restart commands — find the cause before fixing it.
-- If logs are empty, explain the most likely cause from the alert metadata.
-
-Format exactly as:
-DIAGNOSIS: <2-3 sentence root cause, including deploy correlation if relevant>
-FIX: <one shell command>
+- If the alert started soon after a deploy, say so and name the commit.
+- If there are no log lines, say that the hypothesis rests on the alert text alone.
 """
+
+# Commands that change the system. The prompt forbids them; this makes sure one
+# that slips through never reaches the on-call channel looking like advice.
+_UNSAFE_COMMAND = re.compile(
+    r"\b(rm|rmdir|kill|pkill|killall|reboot|shutdown|halt|poweroff|mkfs|dd|truncate|chmod|chown)\b"
+    r"|\bdocker\s+(rm|rmi|kill|stop|restart|prune|system\s+prune|volume\s+rm|network\s+rm)\b"
+    r"|\bdocker[\s-]compose\s+(down|rm|stop|restart|kill|up|pull)\b"
+    r"|\bterraform\s+(apply|destroy|import|taint)\b"
+    r"|\bsystemctl\s+(stop|restart|disable|kill)\b"
+    r"|\b(drop|delete|truncate)\s+(table|from)\b"
+    r"|>\s*/",
+    re.IGNORECASE,
+)
 
 
 def _diagnose(alertname: str, labels: dict, annotations: dict,
               log_lines: list[str], deploy_context: str) -> str:
     if groq_client is None:
         return (
-            "DIAGNOSIS: LLM diagnosis is disabled — GROQ_API_KEY not set in .env.\n"
-            "FIX: Add GROQ_API_KEY=gsk_... to .env and restart: "
-            "docker compose restart llm-alert-autopilot"
+            "HYPOTHESIS: No model was asked: GROQ_API_KEY is not set for the autopilot, "
+            "so there is no hypothesis for this alert.\n"
+            "NEXT CHECK: grep -c '^GROQ_API_KEY=.' /opt/observeops/.env"
         )
 
     log_block = "\n".join(log_lines) if log_lines else "(no recent error logs found in Loki)"
@@ -274,37 +293,72 @@ RECENT ERROR LOGS from Loki ({len(log_lines)} lines):
 _SEVERITY_COLOR = {"critical": "danger", "warning": "warning"}
 
 
+def _parse_answer(text: str) -> tuple[str, str]:
+    """Split a model answer into (hypothesis, next check).
+
+    Accepts the current HYPOTHESIS / NEXT CHECK format and the older
+    DIAGNOSIS / FIX one, and text that runs over several lines.
+    """
+    hypothesis: list[str] = []
+    check: list[str] = []
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        upper = line.upper()
+        if upper.startswith(("HYPOTHESIS:", "DIAGNOSIS:")):
+            current, line = hypothesis, line.split(":", 1)[1].strip()
+        elif upper.startswith(("NEXT CHECK:", "FIX:")):
+            current, line = check, line.split(":", 1)[1].strip()
+        if current is not None and line:
+            current.append(line)
+    return " ".join(hypothesis), " ".join(check).strip().strip("`").strip()
+
+
+def _build_slack_payload(alertname: str, severity: str, answer: str,
+                         log_count: int, deploy_context: str) -> dict:
+    """The Slack message for one alert.
+
+    It used to be titled "AI Diagnosis" with a "Root Cause" and a "Suggested Fix"
+    command, even when the model had seen zero log lines (audit F34). It now says
+    what it is, what it rests on, and never passes on a command that changes the
+    system.
+    """
+    hypothesis, next_check = _parse_answer(answer)
+    if not hypothesis:
+        hypothesis = answer.strip()
+    if _UNSAFE_COMMAND.search(hypothesis):
+        hypothesis = "(withheld: the model's answer contained a command that changes the system)"
+    if next_check and _UNSAFE_COMMAND.search(next_check):
+        logger.warning("Withheld a suggestion that is not read-only for %s: %r", alertname, next_check)
+        check_value = "(withheld: the model suggested a command that changes the system)"
+    else:
+        check_value = f"`{next_check}`" if next_check else "—"
+    evidence = (f"{log_count} recent error log lines from Loki" if log_count
+                else "no log lines found in Loki: this rests on the alert text alone")
+
+    color = _SEVERITY_COLOR.get(severity, "#439FE0")
+    emoji = "🚨" if severity == "critical" else "⚠️"
+    return {
+        "attachments": [{
+            "color": color,
+            "title": f"{emoji} {alertname}: AI hypothesis (unverified)",
+            "fields": [
+                {"title": "Hypothesis (unverified)", "value": hypothesis, "short": False},
+                {"title": "Suggested next check (read-only)", "value": check_value, "short": False},
+                {"title": "Evidence used", "value": evidence, "short": False},
+                {"title": "Recent deploys", "value": deploy_context or "—", "short": False},
+                {"title": "Severity", "value": severity, "short": True},
+            ],
+            "footer": f"ObserveOps alert autopilot | model {LLM_MODEL} | a model's guess, not a diagnosis",
+        }]
+    }
+
+
 def _send_slack(alertname: str, severity: str, diagnosis: str,
                 log_count: int, deploy_context: str):
     if not SLACK_WEBHOOK:
         return
-
-    diag_line = fix_line = ""
-    for line in diagnosis.splitlines():
-        if line.startswith("DIAGNOSIS:"):
-            diag_line = line.replace("DIAGNOSIS:", "").strip()
-        elif line.startswith("FIX:"):
-            fix_line = line.replace("FIX:", "").strip()
-
-    color = _SEVERITY_COLOR.get(severity, "#439FE0")
-    emoji = "🚨" if severity == "critical" else "⚠️"
-
-    fields = [
-        {"title": "Root Cause",      "value": diag_line or diagnosis, "short": False},
-        {"title": "Suggested Fix",   "value": f"`{fix_line}`" if fix_line else "—", "short": False},
-        {"title": "Recent Deploys",  "value": deploy_context or "—",  "short": False},
-        {"title": "Log Lines",       "value": str(log_count),         "short": True},
-        {"title": "Severity",        "value": severity,               "short": True},
-    ]
-
-    payload = {
-        "attachments": [{
-            "color": color,
-            "title": f"{emoji} AI Diagnosis: {alertname}",
-            "fields": fields,
-            "footer": f"ObserveOps LLM Alert Autopilot  |  Groq {LLM_MODEL}",
-        }]
-    }
+    payload = _build_slack_payload(alertname, severity, diagnosis, log_count, deploy_context)
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
         SLACK_WEBHOOK,
@@ -342,10 +396,11 @@ def _record_mttr(alert: dict):
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 
 @app.post("/webhook")
-async def webhook(request: Request):
+async def webhook(request: Request, background_tasks: BackgroundTasks):
     """
     AlertManager webhook receiver.
-    Handles both firing alerts (→ LLM diagnosis) and resolved alerts (→ MTTR tracking).
+    Resolved alerts are recorded here (cheap). Firing alerts are acknowledged at
+    once and diagnosed on a worker thread.
     """
     try:
         body: dict[str, Any] = await request.json()
@@ -361,20 +416,35 @@ async def webhook(request: Request):
                 status="resolved"
             ).inc()
 
-    # Diagnose firing alerts
     firing_alerts = [a for a in body.get("alerts", []) if a.get("status") == "firing"]
     if not firing_alerts:
-        return JSONResponse({"status": "ok", "processed": 0})
+        return JSONResponse({"status": "ok", "queued": 0})
+    for alert in firing_alerts:
+        alerts_received.labels(
+            alertname=alert.get("labels", {}).get("alertname", "UnknownAlert"), status="firing"
+        ).inc()
 
+    # The diagnosis calls Loki, the model and Slack with blocking clients and can
+    # take many seconds. Done here, on this single worker's event loop, it froze
+    # /health and /metrics for that long, during an incident of all times, and
+    # AlertManager, kept waiting, could time out and send the same alert again
+    # (audit F12). Starlette runs a plain-function background task on a worker
+    # thread after the response is sent. The trade-off: the work is held only in
+    # memory, so a restart in the next few seconds loses it, and AlertManager will
+    # not resend an alert it saw accepted.
+    background_tasks.add_task(_diagnose_and_notify, firing_alerts)
+    return JSONResponse({"status": "accepted", "queued": len(firing_alerts)}, status_code=202)
+
+
+def _diagnose_and_notify(firing_alerts: list[dict]) -> None:
+    """Diagnose each firing alert and post it to Slack. Runs on a worker thread."""
     deploy_context = _build_deploy_context()
-    processed = 0
 
     for alert in firing_alerts:
         labels      = alert.get("labels", {})
         annotations = alert.get("annotations", {})
         alertname   = labels.get("alertname", "UnknownAlert")
 
-        alerts_received.labels(alertname=alertname, status="firing").inc()
         logger.info("Processing firing alert: %s", alertname)
 
         start = time.time()
@@ -388,15 +458,12 @@ async def webhook(request: Request):
                         diagnosis, len(log_lines), deploy_context)
 
             alerts_diagnosed.labels(alertname=alertname).inc()
-            processed += 1
 
         except Exception as exc:
             diagnosis_errors.labels(stage=type(exc).__name__).inc()
             logger.error("Diagnosis failed for %s: %s", alertname, exc, exc_info=True)
         finally:
             diagnosis_latency.observe(time.time() - start)
-
-    return JSONResponse({"status": "ok", "processed": processed})
 
 
 @app.post("/deploy-event")

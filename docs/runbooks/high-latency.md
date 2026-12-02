@@ -87,12 +87,18 @@ If memory is near the container limit, Python's garbage collector runs more freq
 Evidence: Only `/ai/*` endpoints are slow.
 
 ```bash
-# Measure Groq API latency directly
-time curl -s -X POST https://api.groq.com/openai/v1/chat/completions \
-  -H "Authorization: Bearer $GROQ_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"llama-3.1-8b-instant","messages":[{"role":"user","content":"hi"}]}' \
-  > /dev/null
+# Time one small request to Groq from inside the service, with the model it is
+# configured to use. The key stays inside the container. (This used to read the key
+# from a host shell variable that is never set there, and to call a retired model.)
+sudo docker exec ragservice python -c "
+import json, os, time, urllib.request
+model = os.environ.get('GROQ_MODEL') or 'openai/gpt-oss-20b'   # empty = the default in rag_pipeline.py
+body = json.dumps({'model': model, 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 5}).encode()
+req = urllib.request.Request('https://api.groq.com/openai/v1/chat/completions', data=body,
+      headers={'Authorization': 'Bearer ' + os.environ['GROQ_API_KEY'], 'Content-Type': 'application/json'})
+started = time.time(); urllib.request.urlopen(req, timeout=30).read()
+print(f'{model}: {time.time() - started:.2f} s')
+"
 ```
 
 If Groq is slow: check status.groq.com. Nothing to do except wait — or switch to a different Groq model with lower latency.

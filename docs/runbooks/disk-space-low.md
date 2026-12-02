@@ -41,7 +41,7 @@ sudo du -sh /var/lib/docker/volumes/*prometheus* 2>/dev/null
 The usual culprits in order of frequency:
 1. Old Docker images accumulating after deploys
 2. Docker build cache
-3. Prometheus TSDB (time-series data, 15-day retention by default)
+3. Prometheus TSDB (time-series data: 35-day retention, set in docker-compose.yml)
 4. Loki log chunks
 5. Application log files
 
@@ -104,7 +104,7 @@ Disk filling up slowly means something is growing without a retention policy.
 | Growing item | Permanent fix |
 |---|---|
 | Docker images | ECR lifecycle policy (already configured — keep 10 images) |
-| Prometheus TSDB | 15-day retention already set in docker-compose.yml |
+| Prometheus TSDB | 35-day retention already set in docker-compose.yml (`--storage.tsdb.retention.time`) |
 | Loki chunks | Loki retention configured — verify `retention_period` in loki config |
 | Build cache | Add `sudo docker builder prune -f` to a weekly cron on the EC2 |
 | App logs | Ensure Docker log rotation is configured (max-size, max-file in docker daemon.json) |

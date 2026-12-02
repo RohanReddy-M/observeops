@@ -227,8 +227,8 @@
 
     {
       "id": 7,
-      "title": "Circuit Breaker State",
-      "description": "Shows Groq circuit breaker health. 1 = closed (healthy), 0 = open (Groq is failing, fast-failing all requests).",
+      "title": "RAGService Reachable (scrape)",
+      "description": "1 when Prometheus can scrape RAGService. This is NOT the Groq circuit breaker: the breaker's state is not exported, so an open breaker still shows UP here. This panel was titled 'Circuit Breaker State' and showed HEALTHY during model outages (audit, 2 Dec 2026).",
       "type": "stat",
       "gridPos": { "x": 16, "y": 7, "w": 8, "h": 5 },
       "targets": [{
@@ -248,7 +248,7 @@
               "type": "value",
               "options": {
                 "0": { "text": "DOWN",    "color": "red",   "index": 0 },
-                "1": { "text": "HEALTHY", "color": "green", "index": 1 }
+                "1": { "text": "UP", "color": "green", "index": 1 }
               }
             }
           ]

@@ -4,6 +4,7 @@ import time
 import logging
 import json
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -36,9 +37,13 @@ try:
     import boto3
     from boto3.dynamodb.conditions import Attr
     from botocore.config import Config as BotoConfig
+    from botocore.exceptions import ClientError
     DYNAMODB_AVAILABLE = True
 except ImportError:
     DYNAMODB_AVAILABLE = False
+
+    class ClientError(Exception):
+        """Stand-in so the `except` clauses below still work without botocore."""
 
 
 # Attributes present on every LogRecord. Anything outside this set was passed by
@@ -56,6 +61,13 @@ class JSONFormatter(logging.Formatter):
             "message": record.getMessage(),
             "logger": record.name,
         }
+        # The trace this line belongs to, when one is active. Grafana jumps from a
+        # trace in Tempo to its logs in Loki by searching for this id; the lines
+        # used to carry only a request id, so that link found nothing (audit F20).
+        span_context = trace.get_current_span().get_span_context()
+        if span_context.is_valid:
+            log_obj["trace_id"] = format(span_context.trace_id, "032x")
+            log_obj["span_id"] = format(span_context.span_id, "016x")
         # logging merges `extra={...}` into the record's __dict__ as top-level
         # attributes — there is no record.extra — so read them back off the record.
         for key, value in record.__dict__.items():
@@ -231,11 +243,35 @@ class DataStoreUnavailable(Exception):
     """Raised when the datastore is configured but unreachable."""
 
 
-def db_list_ships(status: Optional[str] = None) -> list:
+class ShipAlreadyExists(Exception):
+    """A create was asked for a ship_id that is already stored."""
+
+
+class ShipNotFound(Exception):
+    """An update or delete was asked for a ship_id that is not stored."""
+
+
+# The local sample data is one dict shared by the worker threads. The lock makes
+# each check-then-write below atomic, as DynamoDB's condition expressions are.
+_LOCAL_LOCK = threading.Lock()
+
+
+def _condition_failed(error: Exception) -> bool:
+    """True when DynamoDB refused a write because its condition was false."""
+    return (isinstance(error, ClientError)
+            and error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException")
+
+
+def db_list_ships(status: Optional[str] = None) -> tuple[list, bool]:
+    """The ships, and whether the list is complete.
+
+    False means the scan stopped at MAX_SCAN_PAGES with more items unread. The
+    caller must say so: it used to report has_more=false for a list cut short.
+    """
     table = get_dynamodb_table()
     if table is None:
         items = list(_LOCAL_SHIPS.values())
-        return [s for s in items if s.get("status") == status] if status else items
+        return ([s for s in items if s.get("status") == status] if status else items), True
     kwargs = {}
     if status:
         kwargs["FilterExpression"] = Attr("status").eq(status)
@@ -253,9 +289,9 @@ def db_list_ships(status: Optional[str] = None) -> list:
                     "pages": pages, "returned": len(items),
                     "detail": "result is incomplete; add a GSI and Query instead",
                 })
-                break
+                return items, False
             kwargs["ExclusiveStartKey"] = last_key
-        return items
+        return items, True
     except Exception as e:
         # Do NOT fall back to the local sample data. Returning fabricated rows with
         # a 200 is worse than failing: every caller downstream believes it is real.
@@ -275,33 +311,89 @@ def db_get_ship(ship_id: str) -> dict | None:
         raise DataStoreUnavailable(str(e)) from e
 
 
-def db_put_ship(ship: dict) -> dict:
+def db_create_ship(ship: dict) -> dict:
+    """Store a new ship. Raises ShipAlreadyExists instead of replacing one."""
     table = get_dynamodb_table()
     if table is None:
-        _LOCAL_SHIPS[ship["ship_id"]] = ship
+        with _LOCAL_LOCK:
+            if ship["ship_id"] in _LOCAL_SHIPS:
+                raise ShipAlreadyExists(ship["ship_id"])
+            _LOCAL_SHIPS[ship["ship_id"]] = ship
         return ship
     try:
-        table.put_item(Item=ship)
+        # A plain PutItem replaces whatever is stored under the key, so POST used to
+        # overwrite an existing ship and report "created". The condition makes
+        # DynamoDB refuse instead, atomically: two creates cannot both win.
+        table.put_item(Item=ship, ConditionExpression="attribute_not_exists(ship_id)")
         return ship
     # Exception, as in the read paths, not only botocore's ClientError: missing
     # credentials and unreachable endpoints raise other types, and those surfaced
     # as a bare 500 on writes while the same fault on a read was a clean 503.
     except Exception as e:
+        if _condition_failed(e):
+            raise ShipAlreadyExists(ship["ship_id"]) from e
         logger.error("dynamodb_error", extra={"operation": "put_item", "error": str(e)})
         raise DataStoreUnavailable(str(e)) from e
 
 
-def db_delete_ship(ship_id: str) -> bool:
+def db_update_ship(ship_id: str, fields: dict) -> dict:
+    """Change only the given fields of an existing ship; return the stored result.
+
+    This used to read the ship, merge in memory and write the whole item back.
+    Two concurrent updates to different fields then lost one of them, and a delete
+    that landed between the read and the write was undone (audit F11). UpdateItem
+    changes only the named attributes, and the condition refuses to touch a ship
+    that no longer exists.
+    """
     table = get_dynamodb_table()
     if table is None:
-        if ship_id not in _LOCAL_SHIPS:
-            return False
-        del _LOCAL_SHIPS[ship_id]
-        return True
+        with _LOCAL_LOCK:
+            if ship_id not in _LOCAL_SHIPS:
+                raise ShipNotFound(ship_id)
+            _LOCAL_SHIPS[ship_id] = {**_LOCAL_SHIPS[ship_id], **fields}
+            return dict(_LOCAL_SHIPS[ship_id])
+    if not fields:                      # nothing to change: report what is stored
+        current = db_get_ship(ship_id)
+        if current is None:
+            raise ShipNotFound(ship_id)
+        return current
+    # Placeholders for every name and value: `name` and `status` are DynamoDB
+    # reserved words and cannot appear in an expression as they are.
+    names = {f"#f{i}": key for i, key in enumerate(fields)}
+    values = {f":v{i}": value for i, value in enumerate(fields.values())}
     try:
-        table.delete_item(Key={"ship_id": ship_id})
-        return True
+        result = table.update_item(
+            Key={"ship_id": ship_id},
+            UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(fields))),
+            ConditionExpression="attribute_exists(ship_id)",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+            ReturnValues="ALL_NEW",
+        )
+        return result["Attributes"]
     except Exception as e:
+        if _condition_failed(e):
+            raise ShipNotFound(ship_id) from e
+        logger.error("dynamodb_error", extra={"operation": "update_item", "error": str(e)})
+        raise DataStoreUnavailable(str(e)) from e
+
+
+def db_delete_ship(ship_id: str) -> None:
+    """Delete a ship. Raises ShipNotFound when there is none to delete."""
+    table = get_dynamodb_table()
+    if table is None:
+        with _LOCAL_LOCK:
+            if _LOCAL_SHIPS.pop(ship_id, None) is None:
+                raise ShipNotFound(ship_id)
+        return
+    try:
+        # One conditional call instead of a read followed by a delete: the answer
+        # (deleted, or not found) comes from the same moment as the change.
+        table.delete_item(Key={"ship_id": ship_id},
+                          ConditionExpression="attribute_exists(ship_id)")
+    except Exception as e:
+        if _condition_failed(e):
+            raise ShipNotFound(ship_id) from e
         logger.error("dynamodb_error", extra={"operation": "delete_item", "error": str(e)})
         raise DataStoreUnavailable(str(e)) from e
 
@@ -311,36 +403,46 @@ def db_delete_ship(ship_id: str) -> bool:
 async def observability_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     start_time = time.time()
-    response = await call_next(request)
-    duration = time.time() - start_time
-
-    response.headers["X-Request-ID"] = request_id
-
-    # Label with the ROUTE TEMPLATE ("/api/v1/ships/{ship_id}"), never the raw path.
-    # Using request.url.path made every distinct ship_id its own time series, so the
-    # metric's cardinality grew with the data — the classic way to kill a Prometheus.
-    # Unmatched paths collapse to one bucket so scanners probing random URLs cannot
-    # inflate it either.
-    route = request.scope.get("route")
-    endpoint = getattr(route, "path", None) or "__unmatched__"
-
-    REQUEST_COUNT.labels(
-        method=request.method,
-        endpoint=endpoint,
-        status_code=response.status_code
-    ).inc()
-    REQUEST_LATENCY.labels(
-        method=request.method,
-        endpoint=endpoint
-    ).observe(duration)
-    logger.info("request", extra={
-        "request_id": request_id,
-        "method": request.method,
-        "path": str(request.url.path),
-        "status_code": response.status_code,
-        "duration_ms": round(duration * 1000, 2),
-    })
-    return response
+    # What the client gets if the handler raises and nothing converts the exception:
+    # Starlette's outermost error handler answers 500. The request is recorded in
+    # `finally`, so that case is counted too. It used to be skipped: the recording
+    # ran only after call_next returned, and an unhandled exception does not return,
+    # so a crashing release kept the error-rate alerts and the SLO green (audit F04).
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        return response
+    except Exception:
+        logger.exception("unhandled_exception", extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": str(request.url.path),
+        })
+        raise
+    finally:
+        duration = time.time() - start_time
+        # Label with the ROUTE TEMPLATE ("/api/v1/ships/{ship_id}"), never the raw
+        # path. Using request.url.path made every distinct ship_id its own time
+        # series, so cardinality grew with the data, the classic way to kill a
+        # Prometheus. Unmatched paths collapse to one bucket so scanners probing
+        # random URLs cannot inflate it either.
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", None) or "__unmatched__"
+        REQUEST_COUNT.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status_code=status_code,
+        ).inc()
+        REQUEST_LATENCY.labels(method=request.method, endpoint=endpoint).observe(duration)
+        logger.info("request", extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": str(request.url.path),
+            "status_code": status_code,
+            "duration_ms": round(duration * 1000, 2),
+        })
 
 
 # A configured-but-unreachable datastore is a dependency failure, not a bug in the
@@ -447,17 +549,21 @@ def list_ships(
     # The status filter is evaluated by DynamoDB, but AFTER it has read the items
     # (see the note on scan above), and the page is then cut in memory. Fine for
     # a small table; the scalable form is a Query on an index plus a cursor.
-    all_ships = db_list_ships(status=status)
+    all_ships, complete = db_list_ships(status=status)
 
     total = len(all_ships)
     page = all_ships[offset : offset + limit]
 
     return {
         "ships": page,
+        # When the scan stopped at MAX_SCAN_PAGES, `total` counts only what was read
+        # and more ships exist. The response says so instead of claiming the list
+        # is whole (audit F14).
         "total": total,
+        "truncated": not complete,
         "limit": limit,
         "offset": offset,
-        "has_more": (offset + limit) < total,
+        "has_more": (offset + limit) < total or not complete,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -474,7 +580,10 @@ def get_ship(request: Request, ship_id: str):
 @app.post("/api/v1/ships", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
 def create_ship(request: Request, ship: ShipCreate):
-    saved = db_put_ship(ship.model_dump())
+    try:
+        saved = db_create_ship(ship.model_dump())
+    except ShipAlreadyExists:
+        raise HTTPException(status_code=409, detail=f"Ship {ship.ship_id} already exists") from None
     logger.info("ship_created", extra={"ship_id": saved["ship_id"]})
     return {"message": "Ship created", "ship": saved, "timestamp": datetime.now(timezone.utc).isoformat()}
 
@@ -482,11 +591,11 @@ def create_ship(request: Request, ship: ShipCreate):
 @app.put("/api/v1/ships/{ship_id}", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
 def update_ship(request: Request, ship_id: str, updates: ShipUpdate):
-    existing = db_get_ship(ship_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail=f"Ship {ship_id} not found")
-    updated = {**existing, **{k: v for k, v in updates.model_dump().items() if v is not None}}
-    saved = db_put_ship(updated)
+    fields = {k: v for k, v in updates.model_dump().items() if v is not None}
+    try:
+        saved = db_update_ship(ship_id, fields)
+    except ShipNotFound:
+        raise HTTPException(status_code=404, detail=f"Ship {ship_id} not found") from None
     logger.info("ship_updated", extra={"ship_id": ship_id})
     return {"message": "Ship updated", "ship": saved, "timestamp": datetime.now(timezone.utc).isoformat()}
 
@@ -494,10 +603,10 @@ def update_ship(request: Request, ship_id: str, updates: ShipUpdate):
 @app.delete("/api/v1/ships/{ship_id}", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
 def delete_ship(request: Request, ship_id: str):
-    existing = db_get_ship(ship_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail=f"Ship {ship_id} not found")
-    db_delete_ship(ship_id)
+    try:
+        db_delete_ship(ship_id)
+    except ShipNotFound:
+        raise HTTPException(status_code=404, detail=f"Ship {ship_id} not found") from None
     logger.info("ship_deleted", extra={"ship_id": ship_id})
     return {"message": f"Ship {ship_id} deleted", "timestamp": datetime.now(timezone.utc).isoformat()}
 

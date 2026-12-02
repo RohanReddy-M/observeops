@@ -17,8 +17,12 @@ High error rate has wildly different causes. The rate tells you urgency:
 | >50% | Service effectively down | Treat as ServiceDown |
 
 ```bash
-# What is the current error rate?
-curl -s "http://localhost:9090/api/v1/query?query=rate(http_requests_total{status=~'5..'}[5m])/rate(http_requests_total[5m])" \
+# What is the current error rate, per service? Run on the observability server
+# (or locally). Prometheus serves under /prometheus/; the label is status_code;
+# both sides are summed so no series is divided by itself; probes are excluded,
+# as in the alert rule. (This query was wrong on all four counts until Dec 2026.)
+curl -sG "http://localhost:9090/prometheus/api/v1/query" \
+  --data-urlencode 'query=sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics",status_code=~"5.."}[5m])) / sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics"}[5m]))' \
   | python3 -m json.tool
 ```
 
@@ -103,7 +107,8 @@ Fix the code and redeploy. Do not restart without fixing — it will immediately
 
 ```bash
 # Error rate should drop to near 0 after fix
-curl -s "http://localhost:9090/api/v1/query?query=rate(http_requests_total{status=~'5..', job='secureship'}[2m])" \
+curl -sG "http://localhost:9090/prometheus/api/v1/query" \
+  --data-urlencode 'query=sum(rate(http_requests_total{job="secureship",endpoint!~"/health|/ready|/metrics",status_code=~"5.."}[2m]))' \
   | python3 -m json.tool
 
 # Test the specific failing endpoint manually

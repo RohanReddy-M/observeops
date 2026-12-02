@@ -108,6 +108,7 @@ APP_ID=$(terraform output -raw app_instance_id)
 OBS_ID=$(terraform output -raw obs_instance_id)
 PUBLIC_URL=$(terraform output -raw live_url)
 PROBE_RULE=$(terraform output -raw external_probe_rule_name)
+PROBE_ALARM=$(terraform output -raw probe_silent_alarm_name)
 ECR_URL="$(terraform output -raw ecr_secureship_url | cut -d'/' -f1)/observeops"
 
 # ── 2. Wait for first boot to finish ─────────────────────────────────────────
@@ -203,6 +204,9 @@ fi
 
 # ── 5. Arm the outside-in probe ──────────────────────────────────────────────
 aws events enable-rule --name "$PROBE_RULE"
+# Its "probe went silent" alarm is armed with it: until now the probe was not
+# supposed to run, and the alarm would have emailed about that (terraform/alarms.tf).
+aws cloudwatch enable-alarm-actions --alarm-names "$PROBE_ALARM"
 
 echo ""
 echo "==> UP and verified: the deploy passed its smoke tests."

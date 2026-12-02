@@ -1,8 +1,13 @@
 # ─── ObserveOps CI/CD ─────────────────────────────────────────────────────────
 #
-#   pull request to main      test
-#   push to main              test → scans → build 4 images → deploy
+#   pull request to main      test → scans → Terraform checks
+#   push to main              test → scans → Terraform checks → build 4 images → deploy
+#                             → the same commit to the monitoring server
 #   manual run (on main)      the same as a push; scripts/infra-up.sh uses this
+#
+# Pull requests used to run the tests only, so formatting, IaC and secret findings
+# surfaced after the merge (audit F15). They now run every check; only building
+# and deploying wait for main.
 #
 # The build and deploy jobs run only when the AWS stack exists. The stack is
 # torn down between uses, so "is there anything to deploy to?" is a normal
@@ -92,8 +97,16 @@ jobs:
       - name: Install StatusService dependencies
         run: pip install -r apps/statusservice/requirements.txt
 
+      # The autopilot's webhook tests import the service itself, not only its
+      # timestamp parser, so its own requirements are needed here.
+      - name: Install alert autopilot dependencies
+        run: pip install -r apps/llm-alert-autopilot/requirements.txt
+
+      # moto emulates DynamoDB in process for SecureShip's contract tests
+      # (conditional writes, concurrent writers). Pinned: a test tool that changes
+      # under the tests is one more thing that can fail for no reason.
       - name: Install test dependencies
-        run: pip install pytest httpx pytest-asyncio
+        run: pip install pytest httpx pytest-asyncio "moto[dynamodb]==5.2.6"
 
       # Each suite is a separate pytest run because each service has its own
       # `tests` package; collected together they would shadow one another.
@@ -137,6 +150,30 @@ jobs:
           route --verify.receivers=llm-autopilot,slack-warnings alertname=HighLatency severity=warning job=secureship
           route --verify.receivers=watchdog-sink alertname=Watchdog severity=none
 
+      # Dashboard queries had no tests, and five were wrong: 100% for a 10% error
+      # rate, or no data at all (audit F10). The script reads each checked query
+      # straight from the dashboard JSON, so the test cannot drift from what
+      # Grafana runs, and promtool evaluates it against known input.
+      - name: Unit-test the dashboard queries
+        run: |
+          python monitoring/grafana/tests/dashboard_queries.py --out monitoring/grafana/tests/generated_test.yml
+          docker run --rm -v "$PWD/monitoring/grafana/tests:/t" --entrypoint promtool \
+            prom/prometheus:v3.15.0 test rules /t/generated_test.yml
+
+      # The two scripts whose failures cost money or leave a broken release up.
+      # Both run against stub commands; nothing here touches AWS or Docker.
+      - name: Test the teardown check and the deploy rollback
+        run: |
+          bash scripts/tests/test_infra_down.sh
+          bash scripts/tests/test_deploy_rollback.sh
+
+      - name: Lint shell scripts
+        run: |
+          shellcheck -S warning scripts/*.sh scripts/tests/*.sh kubernetes/bootstrap.sh
+          # The boot scripts are Terraform templates: ${...} there is Terraform
+          # interpolation, which shellcheck reads as shell. Errors only.
+          shellcheck -S error terraform/modules/compute/*.sh
+
       - name: Validate the Alloy (log shipper) config
         run: |
           docker run --rm -v "$PWD/monitoring/alloy:/etc/alloy:ro" grafana/alloy:v1.20.1 \
@@ -161,7 +198,6 @@ jobs:
     name: Security Scan
     runs-on: ubuntu-latest
     needs: test
-    if: github.event_name != 'pull_request'
     timeout-minutes: 10
     permissions:
       contents: read
@@ -189,9 +225,14 @@ jobs:
           format: sarif
           output: trivy-results.sarif
 
+      # Not on Dependabot's pull requests or from forks: GitHub gives those runs a
+      # read-only token, so the upload would fail although the scan itself ran.
       - name: Upload Trivy results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        if: >-
+          always() && github.actor != 'dependabot[bot]' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
         with:
           sarif_file: trivy-results.sarif
 
@@ -238,7 +279,6 @@ jobs:
     name: Terraform Lint
     runs-on: ubuntu-latest
     needs: test
-    if: github.event_name != 'pull_request'
     timeout-minutes: 10
 
     steps:
@@ -412,8 +452,8 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       # The app server has no public address and no SSH. The deploy is one SSM
-      # command: pull this repository's main branch (compose file, configs,
-      # deploy.sh) and run deploy.sh with the image tag built above.
+      # command: check out exactly the commit this run built and tested (compose
+      # file, configs, deploy.sh) and run deploy.sh with the image tag built above.
       - name: Deploy to EC2 via SSM
         env:
           REGISTRY: ${{ secrets.ECR_REGISTRY }}
@@ -433,9 +473,13 @@ jobs:
           fi
           echo "Deploying $TAG to $INSTANCE_ID"
 
-          # `git pull --ff-only` refuses to merge: if the checkout on the server has
-          # been edited by hand the deploy stops instead of deploying a mixture.
-          REMOTE="cd /opt/observeops && git pull --ff-only && ECR_REGISTRY=$REGISTRY IMAGE_TAG=$TAG APP_DIR=/opt/observeops AWS_REGION=${{ env.AWS_REGION }} DEPLOY_USER=github-actions bash scripts/deploy.sh"
+          # The server checks out the exact commit this run built, by its full id.
+          # It used to `git pull` main, which takes whatever main is when the deploy
+          # runs: a second push during this run's ten-minute build put that newer
+          # commit's compose file, nginx.conf and deploy.sh next to this commit's
+          # images (audit F06). Like `pull --ff-only` before it, the checkout stops
+          # if the server's copy was edited by hand, instead of deploying a mixture.
+          REMOTE="cd /opt/observeops && git fetch --quiet origin && git checkout --quiet --detach ${{ github.sha }} && ECR_REGISTRY=$REGISTRY IMAGE_TAG=$TAG APP_DIR=/opt/observeops AWS_REGION=${{ env.AWS_REGION }} DEPLOY_USER=github-actions bash scripts/deploy.sh"
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
@@ -475,4 +519,49 @@ jobs:
           done
           show_output
           echo "❌ Deploy did not finish within 12 minutes"
+          exit 1
+
+      # The monitoring server was configured once, at first boot, from whatever
+      # main was then: alert rules, routing and dashboards tested above never
+      # reached it afterwards (audit F08). This puts the same commit there and
+      # runs scripts/deploy-monitoring.sh, which recreates the monitoring
+      # containers and checks that Prometheus really loaded its rules. A failure
+      # fails the run; it does not roll back the application deploy above, which
+      # has already passed its own checks.
+      - name: Roll the same commit out to the monitoring server
+        run: |
+          OBS_ID=$(aws ec2 describe-instances \
+            --filters "Name=tag:Name,Values=observeops-obs-server" \
+                      "Name=instance-state-name,Values=running" \
+            --query "Reservations[0].Instances[0].InstanceId" --output text)
+          if [ -z "$OBS_ID" ] || [ "$OBS_ID" = "None" ]; then
+            echo "❌ No running monitoring server found"
+            exit 1
+          fi
+          REMOTE="cd /opt/observeops && git fetch --quiet origin && git checkout --quiet --detach ${{ github.sha }} && bash scripts/deploy-monitoring.sh"
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$OBS_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "monitoring ${{ github.sha }}" \
+            --parameters "commands=[\"runuser -l ubuntu -c 'git config --global --add safe.directory /opt/observeops; $REMOTE'\"],executionTimeout=[\"600\"]" \
+            --query "Command.CommandId" --output text)
+          for i in $(seq 1 40); do
+            sleep 10
+            STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$OBS_ID" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+            echo "[$i] Status: $STATUS"
+            case "$STATUS" in
+              Success)
+                aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$OBS_ID" \
+                  --query "StandardOutputContent" --output text | tail -n 15
+                echo "✅ Monitoring server on ${{ github.sha }}"
+                exit 0 ;;
+              Failed|Cancelled|TimedOut)
+                aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$OBS_ID" \
+                  --query "[StandardOutputContent,StandardErrorContent]" --output text | tail -n 40
+                echo "❌ Monitoring rollout failed: $STATUS"
+                exit 1 ;;
+            esac
+          done
+          echo "❌ Monitoring rollout did not finish within ~7 minutes"
           exit 1

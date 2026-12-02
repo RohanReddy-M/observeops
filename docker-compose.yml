@@ -239,6 +239,10 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      # Grafana took 128 s to answer after a recreate (half a CPU, 2 Dec 2026).
+      # Without a start period, three failed checks at 30/60/90 s marked it
+      # unhealthy on every start, which fails anything that waits on its health.
+      start_period: 180s
     deploy:
       resources:
         limits:
@@ -270,9 +274,9 @@ services:
     # reports the container unhealthy forever. That is not harmless, because
     # anything that waits on `condition: service_healthy` then never starts.
     # Health is watched from outside instead: Prometheus scrapes this service and
-    # the alert rules fire on up == 0.
-    healthcheck:
-      disable: true
+    # the alert rules fire on up == 0. The image defines no HEALTHCHECK either, so
+    # nothing is set here. Not `healthcheck: disable: true`: Compose's `up --wait`
+    # treats a disabled check as an error and exits 1 although the container runs.
     deploy:
       resources:
         limits:
@@ -353,8 +357,14 @@ services:
       # (api_url_file / url_file) instead of having them sed-ed into the tracked config.
       # user_data writes them from SSM in production. See secrets/README.md.
       - ./monitoring/alertmanager/secrets:/etc/alertmanager/secrets:ro
+      # Silences and the notification log live here. Without a volume both were
+      # lost whenever the container was recreated: a silence set during an
+      # incident vanished on the next deploy, and alerts already sent were sent
+      # again (audit F29).
+      - alertmanager_data:/alertmanager
     command:
       - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
     extra_hosts:
       - "app-server:${APP_SERVER_IP:-host-gateway}"
     healthcheck:
@@ -385,10 +395,18 @@ services:
       - /proc:/host/proc:ro      # Linux process info
       - /sys:/host/sys:ro        # Linux hardware/kernel info
       - /:/rootfs:ro             # Root filesystem (for disk metrics)
+    # --path.rootfs makes the filesystem collector measure the HOST's disks through
+    # the /rootfs mount above. Without it, the mount was unused and the disk
+    # alerts measured the container's own root, right only by coincidence on a
+    # one-volume host (audit F35). The exclusion flag uses its current name:
+    # --collector.filesystem.ignored-mount-points is the pre-1.1 spelling.
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
-      - '--collector.filesystem.ignored-mount-points=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--path.rootfs=/rootfs'
+      # /run holds in-memory runtime files, never disk space; a duplicate /run/user
+      # mount made node_exporter report collection errors when this was tried on WSL.
+      - '--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|host|etc|var/lib/docker/.+|var/lib/containers/storage/.+)($$|/)'
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:9100/metrics"]
       interval: 30s
@@ -404,8 +422,9 @@ services:
     restart: unless-stopped
 
   # ─── LLM Alert Autopilot ─────────────────────────────────────────────────────
-  # Receives AlertManager webhooks, queries Loki for log context,
-  # calls Groq LLM for diagnosis, sends fix command to Slack.
+  # Receives AlertManager webhooks (answers 202 at once), queries Loki for log
+  # context, asks a Groq-hosted model for a hypothesis and one read-only next
+  # check, and posts both to Slack labelled unverified. It runs no commands.
   llm-alert-autopilot:
     image: ${ECR_REGISTRY:-observeops}/llm-alert-autopilot:${IMAGE_TAG:-local}
     build:
@@ -470,9 +489,9 @@ services:
     # reports the container unhealthy forever. That is not harmless, because
     # anything that waits on `condition: service_healthy` then never starts.
     # Health is watched from outside instead: Prometheus scrapes this service and
-    # the alert rules fire on up == 0.
-    healthcheck:
-      disable: true
+    # the alert rules fire on up == 0. The image defines no HEALTHCHECK either, so
+    # nothing is set here. Not `healthcheck: disable: true`: Compose's `up --wait`
+    # treats a disabled check as an error and exits 1 although the container runs.
     deploy:
       resources:
         limits:
@@ -502,8 +521,9 @@ services:
     depends_on:
       tempo:
         condition: service_started
-    healthcheck:
-      disable: true
+    # No health check: the image is distroless (no shell) and defines none, and
+    # Prometheus scrapes the collector on :8888. Not `healthcheck: disable: true`,
+    # which makes `docker compose up --wait` exit 1 although everything runs.
     deploy:
       resources:
         limits:
@@ -523,6 +543,7 @@ volumes:
   loki_data:
   tempo_data:
   alloy_data:
+  alertmanager_data:
 
 # ─── Networks ─────────────────────────────────────────────────────────────────
 # Custom bridge network: containers can reach each other by service name

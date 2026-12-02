@@ -26,10 +26,30 @@ fi
 echo "==> Creating namespace..."
 kubectl apply -f kubernetes/namespace.yaml
 
-echo "==> Creating observeops-secrets (GROQ_API_KEY)..."
+# SecureShip refuses to start without an API key once a DynamoDB table is
+# configured, and its manifest set the table but never a key: every pod
+# crash-looped. The key now comes from this Secret (SECURESHIP_API_KEY); supply
+# one, or a random one is generated. It is printed once, like the Grafana password.
+SECURESHIP_KEY="${SECURESHIP_API_KEY:-}"
+if [ -z "$SECURESHIP_KEY" ]; then
+  SECURESHIP_KEY=$(openssl rand -hex 20)
+  echo "  SECURESHIP_API_KEY not set — generated one (send it as the X-API-Key header):"
+  echo "  ${SECURESHIP_KEY}"
+fi
+
+echo "==> Creating observeops-secrets (GROQ_API_KEY, SECURESHIP_API_KEY)..."
 kubectl create secret generic observeops-secrets \
   --from-literal=GROQ_API_KEY="$GROQ_KEY" \
+  --from-literal=SECURESHIP_API_KEY="$SECURESHIP_KEY" \
   --namespace "$NAMESPACE" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+# All three Deployments run as this ServiceAccount, which only the eksctl config
+# created, so on any other cluster no pod could start. Creating it here is
+# harmless on EKS: applying a manifest without annotations leaves the IRSA role
+# annotation eksctl put on it alone.
+echo "==> Creating ServiceAccount observeops-sa..."
+kubectl create serviceaccount observeops-sa --namespace "$NAMESPACE" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # Previously a real password ("change-me-in-production") was committed directly

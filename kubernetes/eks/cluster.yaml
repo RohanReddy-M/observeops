@@ -1,8 +1,11 @@
-# EKS Cluster configuration using eksctl
-# Run: eksctl create cluster -f kubernetes/eks/cluster.yaml
+# EKS Cluster configuration using eksctl. A DRAFT: it has never been created.
+# Create: eksctl create cluster -f kubernetes/eks/cluster.yaml
+# Delete: eksctl delete cluster -f kubernetes/eks/cluster.yaml
 #
-# Cost estimate: ~₹6000-8000/month (t3.medium nodes)
-# Use infra-up.sh / infra-down.sh to control costs.
+# Cost: the control plane alone is $0.10 an hour (about $73 a month) before any
+# node. scripts/infra-up.sh and infra-down.sh manage the Terraform stack only:
+# they neither create nor delete this cluster, and this line used to say they
+# controlled its cost (audit, 2 Dec 2026). Delete it with eksctl when done.
 
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
@@ -10,7 +13,11 @@ kind: ClusterConfig
 metadata:
   name: observeops
   region: ap-south-1
-  version: "1.29"
+  # 1.29 was no longer offered. Checked 2 Dec 2026 with
+  # `aws eks describe-cluster-versions --region ap-south-1`: 1.35, 1.36 and 1.37
+  # are in standard support. 1.36 runs to August 2027, one release behind the
+  # newest. Check again before creating: versions leave support on a schedule.
+  version: "1.36"
 
 # Managed node groups — AWS handles node patching and replacement
 managedNodeGroups:
@@ -61,6 +68,9 @@ iam:
         Statement:
           - Effect: Allow
             Action:
+              # DescribeTable is what SecureShip's /ready calls to prove it can
+              # reach the table; without it every pod stays not-ready.
+              - dynamodb:DescribeTable
               - dynamodb:GetItem
               - dynamodb:PutItem
               - dynamodb:UpdateItem
@@ -70,7 +80,8 @@ iam:
             Resource: "arn:aws:dynamodb:*:*:table/observeops-*"
 
 addons:
-  # AWS Load Balancer Controller — provisions ALB from Ingress resources
-  - name: aws-load-balancer-controller
   # EBS CSI driver — provisions EBS volumes for PersistentVolumeClaims
   - name: aws-ebs-csi-driver
+  # The AWS Load Balancer Controller (which turns the Ingress into an ALB) is not
+  # an EKS add-on, and listing it here made the create fail. Install it with Helm
+  # after the cluster exists (chart eks/aws-load-balancer-controller).

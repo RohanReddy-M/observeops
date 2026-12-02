@@ -63,6 +63,11 @@ output "external_probe_rule_name" {
   value       = module.lambda.external_probe_rule_name
 }
 
+output "probe_silent_alarm_name" {
+  description = "CloudWatch alarm that fires when the outside-in probe stops running. Created with its actions disabled; scripts/infra-up.sh arms it together with the probe."
+  value       = aws_cloudwatch_metric_alarm.probe_silent.alarm_name
+}
+
 output "grafana_admin_password_parameter" {
   description = "SSM parameter holding the generated Grafana admin password (user: admin)."
   value       = module.compute.grafana_admin_password_parameter

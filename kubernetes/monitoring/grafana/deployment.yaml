@@ -59,8 +59,10 @@ spec:
                 secretKeyRef:
                   name: grafana-secret
                   key: admin-password
+            # Built from the request's own protocol and host: the hard-coded
+            # https://secureship.click/ pointed at a domain that expired in Oct 2026.
             - name: GF_SERVER_ROOT_URL
-              value: "https://secureship.click/grafana/"
+              value: "%(protocol)s://%(domain)s/grafana/"
             - name: GF_SERVER_SERVE_FROM_SUB_PATH
               value: "true"
           volumeMounts:

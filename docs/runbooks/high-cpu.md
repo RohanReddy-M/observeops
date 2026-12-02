@@ -60,11 +60,18 @@ Do NOT restart the container. It will immediately be busy again.
 CPU at 100% but request rate is normal or zero. One process is stuck.
 
 ```bash
-# Get a thread dump to find the stuck function
-sudo docker exec <container_name> kill -3 1
-sudo docker logs <container_name> --tail=30
-# Look for the same function repeated in the dump
+# Which process is hot? (CPU per process inside the container)
+sudo docker top <container_name> -eo pid,pcpu,etime,args
+
+# A stack dump of a running Python process, without stopping it, using py-spy
+# from the host (install once: sudo pip install py-spy). Use the PID from above.
+sudo py-spy dump --pid <PID>
+# Look for the same function at the top of the stack in repeated dumps.
 ```
+
+Do NOT send `kill -3` (SIGQUIT), which this step used to say. Python installs no
+handler for it, so the default action applies: the process terminates. As PID 1 it
+takes the whole container down, which turns a diagnosis into an outage.
 
 Fix the code bug. Then restart:
 ```bash

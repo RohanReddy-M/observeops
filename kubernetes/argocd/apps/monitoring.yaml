@@ -13,6 +13,11 @@ spec:
     repoURL: https://github.com/RohanReddy-M/observeops
     targetRevision: HEAD
     path: kubernetes/monitoring
+    # kubernetes/monitoring holds only sub-folders (prometheus/, grafana/, loki/).
+    # Without recursion Argo CD found no manifests and reported this application
+    # Synced and Healthy while it managed nothing (Career Kit GitOps lab, Oct 2026).
+    directory:
+      recurse: true
   destination:
     server: https://kubernetes.default.svc
     namespace: observeops
