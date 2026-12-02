@@ -64,7 +64,10 @@ def metrics():
     """Prometheus scrapes this endpoint every 15 seconds."""
     return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
 
-@app.route('/status')
+# strict_slashes=False: nginx forwards /status/ unchanged (location /status/ with a
+# bare proxy_pass), and Flask's default answers 404 to a trailing slash the rule
+# does not have. Every request through the front door failed (audit F13).
+@app.route('/status', strict_slashes=False)
 def status():
     """
     Returns system status information.

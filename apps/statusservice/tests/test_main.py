@@ -50,6 +50,13 @@ def test_status_returns_services(client):
     assert "uptime_seconds" in data
 
 
+def test_status_answers_with_a_trailing_slash_too(client):
+    """Audit F13. nginx proxies /status/ unchanged (location /status/), and the
+    service only knew /status, so every request through the front door was a 404."""
+    assert client.get("/status/").status_code == 200
+    assert client.get("/status").status_code == 200
+
+
 # ── Failure simulator ─────────────────────────────────────────────────────────
 def test_fail_no_errors_by_default(client):
     # With FAILURE_RATE=0 (default), every call must succeed
