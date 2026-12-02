@@ -117,12 +117,12 @@
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "rate(http_requests_total{job=\"secureship\"}[5m])",
+          "expr": "sum(rate(http_requests_total{job=\"secureship\"}[5m]))",
           "legendFormat": "SecureShip"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "rate(http_requests_total{job=\"statusservice\"}[5m])",
+          "expr": "sum(rate(status_requests_total{job=\"statusservice\"}[5m]))",
           "legendFormat": "StatusService"
         }
       ],
@@ -147,12 +147,12 @@
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "(rate(http_requests_total{job=\"secureship\",status_code=~\"5..\"}[5m]) / rate(http_requests_total{job=\"secureship\"}[5m])) * 100",
+          "expr": "(sum(rate(http_requests_total{job=\"secureship\",status_code=~\"5..\"}[5m])) / sum(rate(http_requests_total{job=\"secureship\"}[5m]))) * 100",
           "legendFormat": "SecureShip error %"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "(rate(http_requests_total{job=\"statusservice\",status_code=~\"5..\"}[5m]) / rate(http_requests_total{job=\"statusservice\"}[5m])) * 100",
+          "expr": "(sum(rate(status_requests_total{job=\"statusservice\",status=~\"5..\"}[5m])) / sum(rate(status_requests_total{job=\"statusservice\"}[5m]))) * 100",
           "legendFormat": "StatusService error %"
         }
       ],
@@ -185,17 +185,17 @@
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.99, rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m]))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m])))",
           "legendFormat": "SecureShip p99"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.99, rate(http_request_duration_seconds_bucket{job=\"statusservice\"}[5m]))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(status_request_duration_seconds_bucket{job=\"statusservice\"}[5m])))",
           "legendFormat": "StatusService p99"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.50, rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m]))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m])))",
           "legendFormat": "SecureShip p50"
         }
       ],
@@ -222,13 +222,13 @@
     {
       "id": 8,
       "title": "CPU Usage (%)",
-      "description": "Host CPU — alert fires at 80%. Sustained high CPU = need to scale.",
+      "description": "CPU per host; the alert fires at 80%. One gauge per host: an average across hosts used to hide a single hot host.",
       "type": "gauge",
       "gridPos": { "x": 0, "y": 20, "w": 8, "h": 6 },
       "targets": [{
         "datasource": { "type": "prometheus" },
-        "expr": "(1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) * 100",
-        "legendFormat": "CPU %"
+        "expr": "(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) * 100",
+        "legendFormat": "{{instance}}"
       }],
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },

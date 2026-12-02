@@ -50,6 +50,13 @@ def test_status_returns_services(client):
     assert "uptime_seconds" in data
 
 
+def test_request_latency_is_recorded(client):
+    """The p99 panel reads this histogram, which used to stay empty."""
+    client.get("/status")
+    body = client.get("/metrics").data.decode()
+    assert 'status_request_duration_seconds_count{endpoint="/status"}' in body
+
+
 def test_status_answers_with_a_trailing_slash_too(client):
     """Audit F13. nginx proxies /status/ unchanged (location /status/), and the
     service only knew /status, so every request through the front door was a 404."""

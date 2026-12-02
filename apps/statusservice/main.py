@@ -15,7 +15,7 @@ import logging
 import json
 import hashlib
 from datetime import datetime, timezone
-from flask import Flask, jsonify, request, Response
+from flask import Flask, g, jsonify, request, Response
 from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
 
 # ─── Structured JSON Logging ──────────────────────────────────────────────────
@@ -43,6 +43,25 @@ app.start_time = time.time()  # set at import time so gunicorn workers see it
 REQUEST_COUNT = Counter('status_requests_total', 'Total requests', ['endpoint', 'status'])
 REQUEST_LATENCY = Histogram('status_request_duration_seconds', 'Request latency', ['endpoint'])
 FAILURE_RATE = Gauge('status_configured_failure_rate', 'Current configured failure rate')
+
+
+# The latency histogram was declared and never observed, so the dashboard's
+# StatusService p99 panel could only ever be empty (audit, 2 Dec 2026). Every
+# request is timed here. The label is the route rule, never the raw path, so a
+# scanner probing random URLs cannot create new time series.
+@app.before_request
+def _start_timer():
+    g.request_started = time.perf_counter()
+
+
+@app.after_request
+def _observe_latency(response):
+    started = g.pop("request_started", None)
+    if started is not None:
+        endpoint = request.url_rule.rule if request.url_rule else "__unmatched__"
+        REQUEST_LATENCY.labels(endpoint=endpoint).observe(time.perf_counter() - started)
+    return response
+
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
 
