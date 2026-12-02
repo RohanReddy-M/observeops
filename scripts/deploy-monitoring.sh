@@ -27,21 +27,26 @@ cd "$APP_DIR"
 log "recreating: ${SERVICES[*]}"
 docker compose up -d --force-recreate "${SERVICES[@]}"
 
-wait_ready() {   # wait_ready <name> <url>
-    for _ in $(seq 1 30); do
+wait_ready() {   # wait_ready <name> <url> [seconds, default 60]
+    local limit="${3:-60}" waited=0
+    while [ "$waited" -lt "$limit" ]; do
         if curl -sf -m 5 "$2" > /dev/null 2>&1; then
-            log "$1 ready"
+            log "$1 ready after ${waited}s"
             return 0
         fi
         sleep 2
+        waited=$((waited + 2))
     done
-    log "$1 not ready after 60s: $2"
+    log "$1 not ready after ${limit}s: $2"
     return 1
 }
 
 wait_ready prometheus   http://localhost:9090/prometheus/-/ready
 wait_ready alertmanager http://localhost:9093/-/ready
-wait_ready grafana      http://localhost:3000/api/health
+# Grafana 13 at half a CPU took 128 s to answer after a recreate (measured on the
+# local stack, 2 Dec 2026). The first version of this script allowed 60 s and
+# failed on its first real run. 240 s is about twice the measured time.
+wait_ready grafana      http://localhost:3000/api/health "${GRAFANA_READY_SECONDS:-240}"
 
 # Prove what is loaded, not only that the process started: a rule file Prometheus
 # rejected leaves it running with no rules at all.

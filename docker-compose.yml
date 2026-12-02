@@ -239,6 +239,10 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      # Grafana took 128 s to answer after a recreate (half a CPU, 2 Dec 2026).
+      # Without a start period, three failed checks at 30/60/90 s marked it
+      # unhealthy on every start, which fails anything that waits on its health.
+      start_period: 180s
     deploy:
       resources:
         limits:
@@ -270,9 +274,9 @@ services:
     # reports the container unhealthy forever. That is not harmless, because
     # anything that waits on `condition: service_healthy` then never starts.
     # Health is watched from outside instead: Prometheus scrapes this service and
-    # the alert rules fire on up == 0.
-    healthcheck:
-      disable: true
+    # the alert rules fire on up == 0. The image defines no HEALTHCHECK either, so
+    # nothing is set here. Not `healthcheck: disable: true`: Compose's `up --wait`
+    # treats a disabled check as an error and exits 1 although the container runs.
     deploy:
       resources:
         limits:
@@ -485,9 +489,9 @@ services:
     # reports the container unhealthy forever. That is not harmless, because
     # anything that waits on `condition: service_healthy` then never starts.
     # Health is watched from outside instead: Prometheus scrapes this service and
-    # the alert rules fire on up == 0.
-    healthcheck:
-      disable: true
+    # the alert rules fire on up == 0. The image defines no HEALTHCHECK either, so
+    # nothing is set here. Not `healthcheck: disable: true`: Compose's `up --wait`
+    # treats a disabled check as an error and exits 1 although the container runs.
     deploy:
       resources:
         limits:
@@ -517,8 +521,9 @@ services:
     depends_on:
       tempo:
         condition: service_started
-    healthcheck:
-      disable: true
+    # No health check: the image is distroless (no shell) and defines none, and
+    # Prometheus scrapes the collector on :8888. Not `healthcheck: disable: true`,
+    # which makes `docker compose up --wait` exit 1 although everything runs.
     deploy:
       resources:
         limits:

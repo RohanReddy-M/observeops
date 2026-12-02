@@ -94,7 +94,7 @@ That matters at launches and load tests, not at this project's traffic, but the 
 
 **3. Writes had races.** The record says there are "no transactions across multiple records", which is true, but
 single-item writes still need care. Create was a plain `PutItem`, so two clients creating the same `ship_id`
-both got 201 and the second silently overwrote the first. Update read the item, changed it in Python and
+both succeeded and the second silently overwrote the first. Update read the item, changed it in Python and
 wrote the whole item back, so it could revert another client's change, or bring back a ship deleted in between.
 All three now use conditional writes: create with `attribute_not_exists(ship_id)` (409 if it exists);
 update with `UpdateItem` and `attribute_exists(ship_id)` (404 if gone); delete with the same condition.

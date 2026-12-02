@@ -147,7 +147,7 @@ balancer's own address.
 |---|---|
 | Alert rules | 22 in 8 groups, plus 8 recording rules |
 | Grafana dashboards | 5 |
-| Automated tests | 127 Python tests (SecureShip 49, RAG 42, autopilot 17, Lambda 10, StatusService 9), plus in CI: 16 alert-rule scenarios and routing tests, 8 dashboard-query tests, and tests of the deploy rollback and teardown scripts |
+| Automated tests | 127 Python tests (SecureShip 49, RAG 42, autopilot 17, Lambda 10, StatusService 9), plus in CI: 16 alert-rule scenarios and routing tests, 14 dashboard-query tests, and tests of the deploy rollback and teardown scripts |
 | Terraform resources | 87 in the configuration, no-domain mode (75 applied in October) |
 | Architecture decision records | 13 |
 | Runbooks | 9. The RAG service answers questions from these same files |
@@ -226,7 +226,9 @@ analytics/       a small PySpark batch and streaming example, run locally
 ## December 2026 audit
 
 A review in December 2026 found defects that the October run on AWS did not exercise. Each fix has a test that
-failed before it and passes after it, unless the line says otherwise. None of these fixes has run on AWS yet.
+failed before it and passes after it, unless the line says otherwise. None of these fixes has run on AWS yet. They
+have run on the local stack (2 Dec): every Prometheus target up, 30 rules loaded, `/status/` answered through
+nginx, duplicate creates refused with 409, and the monitoring rollout script run end to end.
 
 | Area | What was wrong | Now |
 |---|---|---|
@@ -241,6 +243,8 @@ failed before it and passes after it, unless the line says otherwise. None of th
 | AWS | Every alert depended on the stack it watched; DynamoDB traffic went through the NAT gateway | CloudWatch alarms by email; free gateway endpoints for DynamoDB and S3. Validated, not applied |
 | Kubernetes | SecureShip's manifest could not start (no API key); the EKS version was out of support | Fixed, still not run on a cluster |
 | Runbooks | Wrong URLs and labels; commands that printed secrets or did harm | Corrected; the RAG retrieval tests pass against them |
+| Dashboards, found on the local stack | Error-rate panels showed "No data" when there were no errors; SecureShip's error-rate and latency panels counted health checks, which the alerts leave out, so a panel read 1% while the alert fired at 10% | `or vector(0)`; the alerts' endpoint filter; 6 more dashboard tests |
+| Local run | `docker compose up --wait`, the documented start command, exited 1 although everything ran; Grafana showed unhealthy for a while on every start; the new rollout script timed out on its first real run | Fixed and re-run: exit 0, and the script passes |
 | Claims | Earlier text described the autopilot as finding root causes and fixing them | Corrected here, in the profile README and in [ADR-003](docs/adr/003-dynamodb-over-rds.md) |
 
 Not fixed yet: the list endpoint still scans the whole table; nothing alerts when log ingestion stops; the
