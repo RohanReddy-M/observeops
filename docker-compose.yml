@@ -418,8 +418,9 @@ services:
     restart: unless-stopped
 
   # ─── LLM Alert Autopilot ─────────────────────────────────────────────────────
-  # Receives AlertManager webhooks, queries Loki for log context,
-  # calls Groq LLM for diagnosis, sends fix command to Slack.
+  # Receives AlertManager webhooks (answers 202 at once), queries Loki for log
+  # context, asks a Groq-hosted model for a hypothesis and one read-only next
+  # check, and posts both to Slack labelled unverified. It runs no commands.
   llm-alert-autopilot:
     image: ${ECR_REGISTRY:-observeops}/llm-alert-autopilot:${IMAGE_TAG:-local}
     build:

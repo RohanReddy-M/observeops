@@ -1,6 +1,6 @@
 # ADR-003: DynamoDB Instead of RDS (PostgreSQL/MySQL)
 
-**Status:** Accepted
+**Status:** Accepted; amended 2026-12-02 (see the amendment at the end, which corrects parts of this record)
 **Date:** 2026-05-01
 
 ---
@@ -75,6 +75,51 @@ We chose on-demand billing over provisioned capacity because:
 - No complex joins — if schema evolves to require them, migration is non-trivial
 - Local development requires DynamoDB Local or the in-memory fallback (which we've implemented)
 
+## Amendment, 2 December 2026
+
+An audit (F38) found that this record describes the workload more simply than the code that serves it.
+The decision stands for a small registry; four statements above were wrong or incomplete.
+
+**1. Listing is not key-value.** `GET /api/v1/ships` is a `Scan`: it reads every item in the table, and a
+`status` filter is applied after the read, so a filtered list costs as much as an unfiltered one. Only
+`GET /ships/{ship_id}` is a key lookup. A scan returns at most 1 MB per call; the code first ignored
+`LastEvaluatedKey` and silently returned partial lists. It now follows the pages, stops at `MAX_SCAN_PAGES`
+and says `"truncated": true` when it stopped early ([apps/secureship/main.py](../../apps/secureship/main.py)).
+For a table of a few hundred items this is fine. For a large one, list access needs its own key design.
+
+**2. On-demand does not scale "to any load instantly".** On-demand capacity adapts to traffic, but AWS
+documents that a table can be throttled if traffic rises to more than double its previous peak within
+30 minutes ([On-demand capacity mode](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html)).
+That matters at launches and load tests, not at this project's traffic, but the original claim was too strong.
+
+**3. Writes had races.** The record says there are "no transactions across multiple records", which is true, but
+single-item writes still need care. Create was a plain `PutItem`, so two clients creating the same `ship_id`
+both got 201 and the second silently overwrote the first. Update read the item, changed it in Python and
+wrote the whole item back, so it could revert another client's change, or bring back a ship deleted in between.
+All three now use conditional writes: create with `attribute_not_exists(ship_id)` (409 if it exists);
+update with `UpdateItem` and `attribute_exists(ship_id)` (404 if gone); delete with the same condition.
+Tests that interleave a second writer against an emulated DynamoDB (moto) show each race and its fix
+([tests/test_dynamodb_contract.py](../../apps/secureship/tests/test_dynamodb_contract.py)).
+
+**4. The obvious index is a trap.** The tempting fix for "list ships by status" is a global secondary index with
+`status` as its partition key. `status` has a handful of values, so most items would share one or two
+partition keys, and reads and writes of that index would concentrate on the partitions behind them (a hot
+partition), throttling the index and, through it, writes to the table. A design that spreads load would use a
+higher-cardinality key, or a status key with a shard suffix and a sort key such as `created_at`. Not built:
+the current table does not need it.
+
+**What did not change:** no joins, no cross-record transactions, no connection pool, PITR in one setting,
+encryption at rest. Those reasons still hold.
+
 ## The Interview Answer
 
-"We chose DynamoDB because our access pattern is simple key-value lookups by ship_id — exactly what DynamoDB is optimized for. There are no joins, no complex queries, no transactions across records. The key design principle was: define access patterns first, then choose the database. For a ship registry doing CRUD by primary key, DynamoDB gives us single-digit millisecond reads, zero operational overhead, and automatic scaling with no connection pool to manage. If we needed complex reporting or cross-record transactions, we'd use PostgreSQL instead."
+Superseded 2 December 2026. The earlier answer called the whole workload "simple key-value lookups", which
+the list endpoint is not.
+
+"Lookups by `ship_id` are key-value, and that is what DynamoDB serves best. Listing is a scan, which is fine at
+this size and would need its own key design at scale; a GSI on `status` would be the wrong one, because a
+low-cardinality key makes a hot partition. There are no joins or cross-record transactions, so I avoided
+running a database engine. Single-item writes still race, so create, update and delete are conditional
+writes, and a test shows each race. On-demand billing suits unpredictable, low traffic, but it is not
+unlimited: AWS documents throttling when traffic more than doubles its previous peak within 30 minutes.
+If we needed reporting or multi-record transactions, PostgreSQL would be the better fit."

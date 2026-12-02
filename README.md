@@ -10,6 +10,10 @@ tested there, and torn down. Nothing is running publicly now. The results are in
 [docs/postmortems/2026-10-07-aws-verification.md](docs/postmortems/2026-10-07-aws-verification.md).
 The domain the project used, secureship.click, expired on 1 October 2026. The stack does not need a domain.
 
+**December 2026.** An audit found defects that the October run did not exercise; the fixes are listed under
+[December 2026 audit](#december-2026-audit). They pass the tests below, locally and in CI's configuration,
+but have not yet run on AWS.
+
 ---
 
 ## What runs, and what is only written
@@ -18,10 +22,10 @@ Every row says where its evidence is. "Verified on AWS" means it was exercised o
 
 | Part | State | Evidence |
 |---|---|---|
-| SecureShip API (FastAPI, DynamoDB) | Runs locally and on AWS | 38 tests. On AWS: no key → 401, right key → 200 |
-| StatusService (Flask) | Runs locally and on AWS | 7 tests. Used as the failure injector for chaos tests |
+| SecureShip API (FastAPI, DynamoDB) | Runs locally and on AWS | 49 tests, 6 of them against an emulated DynamoDB (moto). On AWS: no key → 401, right key → 200 |
+| StatusService (Flask) | Runs locally and on AWS | 9 tests. Used as the failure injector for chaos tests |
 | RAGService (LangGraph, FAISS, Groq) | Runs locally and on AWS | 42 tests, including retrieval against the real embedding model. Answers come from the runbooks, or the service says it has no context |
-| LLM alert autopilot | Runs locally and on AWS | 12 tests. Reads the service's logs from Loki, asks a model, posts to Slack. Its output is a hypothesis, not a verified diagnosis |
+| LLM alert autopilot | Runs locally and on AWS | 17 tests. Reads the service's logs from Loki, asks a model, posts to Slack a hypothesis labelled unverified and one read-only next check |
 | nginx front door | Runs locally and on AWS | Routes, rate limits, and the internal-only ingest route checked by hand |
 | Prometheus, AlertManager, Grafana (5 dashboards), Loki, Tempo, Grafana Alloy, OpenTelemetry Collector | Runs locally and on AWS | 13 of 13 scrape targets up, on both hosts |
 | 22 alert rules and 8 recording rules | Run | Unit tests with `promtool` in CI, including a case that must not fire |
@@ -32,7 +36,7 @@ Every row says where its evidence is. "Verified on AWS" means it was exercised o
 | Audit alerter (Lambda) | Verified on AWS | A security-group change reached Slack about four seconds after the API call |
 | Outside-in probe (Lambda) | Deployed on AWS, armed after the first deploy | Requests the public URL every five minutes from outside the VPC |
 | Deadman switch (`Watchdog`) | Routing is in place and tested. **The external heartbeat is not configured**, so the ping goes nowhere until its URL is stored in SSM | `monitoring/alertmanager/alertmanager.yml` |
-| Terraform (75 resources) | Plan and apply ran on AWS | `terraform/`. State in S3 with a lock file |
+| Terraform (87 resources) | 75 were applied on AWS in October; the 12 added in December (VPC endpoints, a security group rule, CloudWatch alarms and their SNS topic) are validated, not applied | `terraform/`. State in S3 with a lock file |
 | CI/CD (GitHub Actions, OIDC) | Ran on AWS: build, deploy, smoke tests | `.github/workflows/deploy.yml` |
 | Kubernetes manifests | Written. Not applied to any cluster | `kubernetes/` |
 | EKS cluster definition | Written. Never created | `kubernetes/eks/cluster.yaml` |
@@ -106,6 +110,8 @@ There is no required `make` step on Windows: every Makefile target is a plain co
 | Lambda handlers | `pytest apps/lambda/tests -q` |
 | Alert rules, as CI runs them | `docker run --rm -v "$PWD/monitoring/prometheus:/rules" --entrypoint promtool prom/prometheus:v3.15.0 test rules /rules/tests/alerts_test.yml` |
 | Compose file | `docker compose config --quiet` |
+| Dashboard queries (Docker) | `python monitoring/grafana/tests/dashboard_queries.py --out monitoring/grafana/tests/generated_test.yml`, then promtool `test rules` on that file, as in CI |
+| Deploy rollback and teardown scripts (bash) | `bash scripts/tests/test_deploy_rollback.sh` and `bash scripts/tests/test_infra_down.sh` |
 | Kill a service and time the alert | `bash scripts/chaos.sh secureship` (with the stack running) |
 | Crash a service and check it heals | `bash scripts/chaos.sh secureship --scenario=crash` |
 | Diagnose a failure you were not told about | `python scripts/gameday.py start`, then `hint`, `reveal` or `abort` |
@@ -141,11 +147,11 @@ balancer's own address.
 |---|---|
 | Alert rules | 22 in 8 groups, plus 8 recording rules |
 | Grafana dashboards | 5 |
-| Automated tests | 109 (SecureShip 38, RAG 42, autopilot 12, Lambda 10, StatusService 7), plus alert-rule and routing tests in CI |
-| Terraform resources | 75 (no-domain mode) |
+| Automated tests | 127 Python tests (SecureShip 49, RAG 42, autopilot 17, Lambda 10, StatusService 9), plus in CI: 16 alert-rule scenarios and routing tests, 8 dashboard-query tests, and tests of the deploy rollback and teardown scripts |
+| Terraform resources | 87 in the configuration, no-domain mode (75 applied in October) |
 | Architecture decision records | 13 |
 | Runbooks | 9. The RAG service answers questions from these same files |
-| SLO | SecureShip availability 99.5% over 30 days (error budget 216 minutes); RAG success 95% |
+| SLO | SecureShip availability 99.5% over 30 days, counting user requests only (health checks excluded); RAG success 95%. The stack is torn down between uses, so no full 30-day window has ever been measured |
 | Measured detection | A killed service's alert is firing 74 s later (scrape failed +5 s, pending +14 s, firing +74 s) |
 
 ---
@@ -161,7 +167,10 @@ lists what is still wide, and that list is the honest part.
 
 ## Known limits
 
-- One instance per role, and one NAT gateway in one zone. If the NAT gateway fails, both servers lose outbound access.
+- One instance per role, and one NAT gateway in one zone. If the NAT gateway fails, both servers lose outbound access,
+  including the monitoring server's route to Slack. DynamoDB and S3 traffic use free gateway endpoints and no longer
+  depend on it; the CloudWatch alarms (email) do not depend on it either.
+- The autopilot holds queued diagnoses in memory: a restart in the seconds after an alert loses that diagnosis.
 - Outbound traffic from both servers is not restricted.
 - Prometheus is readable from the internet at `/prometheus/`. Its admin endpoints are blocked.
 - StatusService's `/fail` and `/load` are public. They exist to cause errors and load.
@@ -184,7 +193,7 @@ lists what is still wide, and that list is the honest part.
 |---|---|
 | [001](docs/adr/001-two-server-architecture.md) | Monitoring on a separate server from what it monitors |
 | [002](docs/adr/002-ssm-over-ssh.md) | Session Manager instead of SSH |
-| [003](docs/adr/003-dynamodb-over-rds.md) | DynamoDB for a key-value registry |
+| [003](docs/adr/003-dynamodb-over-rds.md) | DynamoDB for a small registry (amended December 2026: listing is a scan, writes are conditional) |
 | [004](docs/adr/004-oidc-over-iam-keys.md) | OIDC for CI, no stored AWS keys |
 | [005](docs/adr/005-rag-with-grounding-check.md) | RAG with a grounding check that refuses to answer |
 | [006](docs/adr/006-prometheus-over-managed-monitoring.md) | Self-hosted Prometheus, Grafana, Loki |
@@ -211,6 +220,32 @@ docs/runbooks/   nine runbooks, which the RAG service answers from
 docs/postmortems/ measured experiments and what they showed
 analytics/       a small PySpark batch and streaming example, run locally
 ```
+
+---
+
+## December 2026 audit
+
+A review in December 2026 found defects that the October run on AWS did not exercise. Each fix has a test that
+failed before it and passes after it, unless the line says otherwise. None of these fixes has run on AWS yet.
+
+| Area | What was wrong | Now |
+|---|---|---|
+| SecureShip | A request that crashed was not counted in the error-rate metric, so the error alerts could not see crashes | Recorded in `finally`, as a 500 |
+| SecureShip | Two creates with one `ship_id` both succeeded; updates could undo a concurrent change; lists over 1 MB were cut short silently | Conditional writes (409 / 404); lists follow pages and report `truncated` |
+| Dashboards | Error-rate panels divided each series by itself and showed 100% or no data; some queried metrics that do not exist | Ratios of sums; the corrected panel queries are tested against sample data in CI |
+| Alerts | Health checks counted as users, diluting the error rate below every threshold; SLO alerts had no `job` label, so a SecureShip SLO alert muted the RAG one | User requests only; SLO alerts name their service |
+| Autopilot | The model call blocked the event loop, so the service stopped answering during a diagnosis; the model was asked for a root cause and a shell fix, which Slack showed as the answer | 202 at once, diagnosis in the background; posts say "hypothesis (unverified)" and withhold destructive commands |
+| Deploy | The server pulled the branch head, not the commit CI built and tested; only three health checks triggered rollback, so other failed steps left a half-deployed release | Checks out the built commit; rollback restores the previous commit and checks all endpoints. Tested with a stubbed Docker, not on AWS |
+| Monitoring rollout | Rule, routing and dashboard changes never reached the monitoring server after its first boot | CI rolls the same commit out to it. Not yet run |
+| Teardown | `infra-down.sh` printed "Down" when its AWS checks failed | A check that cannot run is UNKNOWN and fails the script |
+| AWS | Every alert depended on the stack it watched; DynamoDB traffic went through the NAT gateway | CloudWatch alarms by email; free gateway endpoints for DynamoDB and S3. Validated, not applied |
+| Kubernetes | SecureShip's manifest could not start (no API key); the EKS version was out of support | Fixed, still not run on a cluster |
+| Runbooks | Wrong URLs and labels; commands that printed secrets or did harm | Corrected; the RAG retrieval tests pass against them |
+| Claims | Earlier text described the autopilot as finding root causes and fixing them | Corrected here, in the profile README and in [ADR-003](docs/adr/003-dynamodb-over-rds.md) |
+
+Not fixed yet: the list endpoint still scans the whole table; nothing alerts when log ingestion stops; the
+dependency upgrades waiting in Dependabot, including the move off `langchain-community`, which is being retired;
+the autopilot does not check at deploy time that its configured model still exists.
 
 ---
 
