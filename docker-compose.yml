@@ -353,8 +353,14 @@ services:
       # (api_url_file / url_file) instead of having them sed-ed into the tracked config.
       # user_data writes them from SSM in production. See secrets/README.md.
       - ./monitoring/alertmanager/secrets:/etc/alertmanager/secrets:ro
+      # Silences and the notification log live here. Without a volume both were
+      # lost whenever the container was recreated: a silence set during an
+      # incident vanished on the next deploy, and alerts already sent were sent
+      # again (audit F29).
+      - alertmanager_data:/alertmanager
     command:
       - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
     extra_hosts:
       - "app-server:${APP_SERVER_IP:-host-gateway}"
     healthcheck:
@@ -385,10 +391,18 @@ services:
       - /proc:/host/proc:ro      # Linux process info
       - /sys:/host/sys:ro        # Linux hardware/kernel info
       - /:/rootfs:ro             # Root filesystem (for disk metrics)
+    # --path.rootfs makes the filesystem collector measure the HOST's disks through
+    # the /rootfs mount above. Without it, the mount was unused and the disk
+    # alerts measured the container's own root, right only by coincidence on a
+    # one-volume host (audit F35). The exclusion flag uses its current name:
+    # --collector.filesystem.ignored-mount-points is the pre-1.1 spelling.
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
-      - '--collector.filesystem.ignored-mount-points=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--path.rootfs=/rootfs'
+      # /run holds in-memory runtime files, never disk space; a duplicate /run/user
+      # mount made node_exporter report collection errors when this was tried on WSL.
+      - '--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|host|etc|var/lib/docker/.+|var/lib/containers/storage/.+)($$|/)'
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:9100/metrics"]
       interval: 30s
@@ -523,6 +537,7 @@ volumes:
   loki_data:
   tempo_data:
   alloy_data:
+  alertmanager_data:
 
 # ─── Networks ─────────────────────────────────────────────────────────────────
 # Custom bridge network: containers can reach each other by service name

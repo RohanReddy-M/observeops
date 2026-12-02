@@ -5,7 +5,7 @@
 # Who may talk to whom, and nothing else:
 #
 #   internet ──80/443──▶ ALB ──80──▶ app server (nginx)
-#   obs server ──8001-8003, 8080, 9080, 9100──▶ app server   Prometheus scrapes; AlertManager → autopilot
+#   obs server ──8001-8003, 8080, 8888, 9080, 9100──▶ app server   Prometheus scrapes; AlertManager → autopilot
 #   app server ──3000, 9090, 9093, 3100, 4317──▶ obs server   nginx proxy, logs, traces, alert state
 #
 # Every rule names the SECURITY GROUP that may connect, not an address range.
@@ -119,6 +119,15 @@ resource "aws_vpc_security_group_ingress_rule" "app_node_exporter_from_obs" {
   ip_protocol                  = "tcp"
   from_port                    = 9100
   to_port                      = 9100
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_otel_metrics_from_obs" {
+  security_group_id            = aws_security_group.app.id
+  description                  = "Prometheus scrapes the OpenTelemetry collector's own metrics"
+  referenced_security_group_id = aws_security_group.observability.id
+  ip_protocol                  = "tcp"
+  from_port                    = 8888
+  to_port                      = 8888
 }
 
 resource "aws_vpc_security_group_ingress_rule" "app_alloy_from_obs" {
