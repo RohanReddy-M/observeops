@@ -255,6 +255,7 @@ tests:
           - exp_labels:
               severity: critical
               slo: "true"
+              job: secureship
             exp_annotations:
               summary: "SecureShip burn rate critical (1h: 40x)"
               description: "Error budget burning fast on both 1h and 6h windows. Monthly budget will be exhausted in hours. Check error rate and recent deploys immediately."
@@ -270,3 +271,75 @@ tests:
       - eval_time: 6h10m
         alertname: SecureShipBurnRateTooHigh
         exp_alerts: []
+
+  # ── Health checks are not users (audit F09, 2 Dec 2026) ─────────────────────
+  # The SLI and the error-rate alerts counted /health, /ready and /metrics, which
+  # Docker, the deploy and Prometheus itself call all the time. In a demo with
+  # little real traffic, 10% of user requests failing was diluted to under 1% by
+  # probes answering 200, and nothing paged. Both cases below fired nothing
+  # before the probes were excluded.
+  - name: probe traffic does not hide a 20 percent user error ratio from the burn-rate alert
+    interval: 15s
+    input_series:
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/api/v1/ships", status_code="200"}'
+        values: '0+80x1500'
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/api/v1/ships", status_code="500"}'
+        values: '0+20x1500'
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/health", status_code="200"}'
+        values: '0+1000x1500'
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/metrics", status_code="200"}'
+        values: '0+500x1500'
+    alert_rule_test:
+      - eval_time: 6h10m
+        alertname: SecureShipBurnRateTooHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: "true"
+              job: secureship
+            exp_annotations:
+              summary: "SecureShip burn rate critical (1h: 40x)"
+              description: "Error budget burning fast on both 1h and 6h windows. Monthly budget will be exhausted in hours. Check error rate and recent deploys immediately."
+
+  - name: probe traffic does not hide a 10 percent user error rate from HighErrorRate
+    interval: 15s
+    input_series:
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/api/v1/ships", status_code="200"}'
+        values: '0+90x60'
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/api/v1/ships", status_code="500"}'
+        values: '0+10x60'
+      - series: 'http_requests_total{job="secureship", method="GET", endpoint="/health", status_code="200"}'
+        values: '0+1000x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: secureship
+            exp_annotations:
+              summary: "High error rate on secureship"
+              description: "Error rate is 10% for secureship. Normal is < 1%. Check logs in Grafana Loki dashboard."
+
+  # ── SLO alerts name their service (audit F30) ───────────────────────────────
+  # AlertManager's inhibition compares `job`. The SLO alerts are computed from
+  # sum() and had no job label; a missing label compares equal to a missing label,
+  # so a critical SecureShip SLO alert silently muted the RAG SLO warning.
+  - name: the RAG success SLO alert carries job=ragservice
+    interval: 15s
+    input_series:
+      - series: 'llm_requests_total{job="ragservice", model="m", status="success"}'
+        values: '0+80x60'
+      - series: 'llm_requests_total{job="ragservice", model="m", status="error"}'
+        values: '0+20x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: RAGServiceSuccessSLOBreach
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: "true"
+              job: ragservice
+            exp_annotations:
+              summary: "RAGService query success SLO breached (80%)"
+              description: "Query success rate 80% is below 95% target. Groq API may be throttling. Check console.groq.com for quota usage."

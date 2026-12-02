@@ -61,11 +61,16 @@ groups:
         # as a bare rate() / rate(), PromQL matches series on identical label sets,
         # so each 5xx series was divided by itself: the result was 100% whenever a
         # single 5xx existed and the threshold was meaningless.
+        #
+        # Probe endpoints are excluded on both sides (audit F09): /health, /ready and
+        # /metrics answer 200 constantly and diluted real user failures below the
+        # threshold. With little user traffic the ratio is noisier; `for:` absorbs
+        # single errors.
         expr: |
           (
-            sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m]))
+            sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics",status_code=~"5.."}[5m]))
             /
-            sum by (job) (rate(http_requests_total[5m]))
+            sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics"}[5m]))
           ) * 100 > 5
         for: 2m
         labels:
@@ -77,9 +82,9 @@ groups:
       - alert: CriticalErrorRate
         expr: |
           (
-            sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m]))
+            sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics",status_code=~"5.."}[5m]))
             /
-            sum by (job) (rate(http_requests_total[5m]))
+            sum by (job) (rate(http_requests_total{endpoint!~"/health|/ready|/metrics"}[5m]))
           ) * 100 > 25
         for: 1m
         labels:
@@ -117,7 +122,7 @@ groups:
         # could page for the whole service.
         expr: |
           histogram_quantile(0.99,
-            sum by (le, job) (rate(http_request_duration_seconds_bucket[5m]))
+            sum by (le, job) (rate(http_request_duration_seconds_bucket{endpoint!~"/health|/ready|/metrics"}[5m]))
           ) > 2
         for: 3m
         labels:
@@ -333,9 +338,14 @@ groups:
         # Unlike HighErrorRate (fires on spikes), this fires on sustained degradation.
         expr: slo:secureship_availability:ratio_rate5m < 0.995
         for: 5m
+        # `job` is set by hand on every SLO alert: the recording rules use sum(),
+        # which drops it, and AlertManager's inhibition compares `job`. A missing
+        # label equals a missing label, so these alerts used to mute unrelated
+        # warnings from other services (audit F30).
         labels:
           severity: critical
           slo: "true"
+          job: secureship
         annotations:
           summary: "SecureShip availability SLO breached ({{ $value | humanizePercentage }})"
           description: "Availability is {{ $value | humanizePercentage }}, below 99.5% SLO target. Error budget is being consumed. Check error rate and recent deploys."
@@ -350,6 +360,7 @@ groups:
         labels:
           severity: warning
           slo: "true"
+          job: secureship
         annotations:
           summary: "SecureShip error budget below 20% ({{ $value | humanize }}% remaining)"
           description: "Only {{ $value | humanize }}% of the 216-minute monthly error budget remains. Avoid feature deploys. Investigate error sources in Grafana → SLO Dashboard."
@@ -368,6 +379,7 @@ groups:
         labels:
           severity: critical
           slo: "true"
+          job: secureship
         annotations:
           summary: "SecureShip burn rate critical (1h: {{ $value | humanize }}x)"
           description: "Error budget burning fast on both 1h and 6h windows. Monthly budget will be exhausted in hours. Check error rate and recent deploys immediately."
@@ -378,6 +390,7 @@ groups:
         labels:
           severity: warning
           slo: "true"
+          job: ragservice
         annotations:
           summary: "RAGService query success SLO breached ({{ $value | humanizePercentage }})"
           description: "Query success rate {{ $value | humanizePercentage }} is below 95% target. Groq API may be throttling. Check console.groq.com for quota usage."

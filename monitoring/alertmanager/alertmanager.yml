@@ -145,6 +145,12 @@ receivers:
 inhibit_rules:
   - source_matchers:
       - severity = "critical"
+      # Only an alert that names its job may mute anything. For `equal`, a missing
+      # label counts as equal to a missing label, so a critical alert without `job`
+      # used to mute every job-less warning, including another service's SLO
+      # warning (audit F30). The SLO alerts now set `job`; this guard keeps a
+      # future rule that forgets it from silently muting unrelated alerts.
+      - job =~ ".+"
     target_matchers:
       - severity = "warning"
     # If a critical alert fires for job X, suppress all warnings for job X.
