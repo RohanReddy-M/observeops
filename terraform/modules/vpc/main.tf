@@ -178,3 +178,34 @@ resource "aws_route_table_association" "private" {
   subnet_id      = aws_subnet.private[count.index].id
   route_table_id = aws_route_table.private.id
 }
+
+# ─── Gateway endpoints for DynamoDB and S3 ────────────────────────────────────
+# Traffic from the private subnets to DynamoDB and S3 now goes to AWS directly
+# instead of through the NAT gateway. Gateway endpoints cost nothing, per hour
+# or per GB. Two reasons (audit F18):
+#   - The API's database path no longer depends on the single NAT gateway. A NAT
+#     or zone failure used to cut SecureShip off from DynamoDB, not only from the
+#     internet as the README said.
+#   - ECR stores image layers in S3, so image pulls (over a gigabyte for
+#     RAGService) stop paying NAT data-processing charges.
+# ECR's and SSM's own APIs, Slack and the LLM API still need the NAT gateway;
+# interface endpoints for ECR and SSM would cost about $0.01 an hour each, per zone.
+data "aws_region" "current" {}
+
+resource "aws_vpc_endpoint" "dynamodb" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.dynamodb"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.private.id]
+
+  tags = merge(var.common_tags, { Name = "${var.project_name}-dynamodb-endpoint" })
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.private.id]
+
+  tags = merge(var.common_tags, { Name = "${var.project_name}-s3-endpoint" })
+}

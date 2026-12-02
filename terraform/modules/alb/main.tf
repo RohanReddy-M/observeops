@@ -37,9 +37,16 @@ resource "aws_lb_target_group" "app" {
   protocol = "HTTP"
   vpc_id   = var.vpc_id
 
+  # /health goes through nginx to SecureShip's liveness endpoint. It used to be
+  # /nginx-health, a static 200 from nginx itself, so the console showed the
+  # target healthy while every service behind nginx was down (audit F25). With a
+  # single target the load balancer keeps routing even when it is unhealthy
+  # ("fail open"), so this changes what the console and the UnHealthyHostCount
+  # alarm (terraform/alarms.tf) report, not where traffic goes. Not /ready: a
+  # DynamoDB outage would then mark every target unhealthy at once.
   health_check {
     enabled             = true
-    path                = "/nginx-health"
+    path                = "/health"
     healthy_threshold   = 2
     unhealthy_threshold = 3
     interval            = 30

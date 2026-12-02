@@ -198,6 +198,10 @@ ok "CI role: main branch and production environment only; push project images, d
 # API Call via CloudTrail") only when a trail exists. The first trail's
 # management events cost nothing; the bucket holds a few megabytes.
 make_private_bucket "$TRAIL_BUCKET"
+# Versioned for the same reason as the state bucket: log-file validation (below)
+# makes a changed or deleted log detectable, and versioning makes it recoverable.
+# The trail bucket used to have no versioning (audit F24).
+aws s3api put-bucket-versioning --bucket "$TRAIL_BUCKET" --versioning-configuration Status=Enabled
 TRAIL_ARN="arn:aws:cloudtrail:${REGION}:${ACCOUNT_ID}:trail/${TRAIL_NAME}"
 cat > "$TMP_DIR/trail-bucket.json" <<EOF
 {
