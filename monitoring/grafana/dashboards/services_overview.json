@@ -147,12 +147,12 @@
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "(sum(rate(http_requests_total{job=\"secureship\",status_code=~\"5..\"}[5m])) / sum(rate(http_requests_total{job=\"secureship\"}[5m]))) * 100",
+          "expr": "((sum(rate(http_requests_total{job=\"secureship\",endpoint!~\"/health|/ready|/metrics\",status_code=~\"5..\"}[5m])) or vector(0)) / sum(rate(http_requests_total{job=\"secureship\",endpoint!~\"/health|/ready|/metrics\"}[5m]))) * 100",
           "legendFormat": "SecureShip error %"
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "(sum(rate(status_requests_total{job=\"statusservice\",status=~\"5..\"}[5m])) / sum(rate(status_requests_total{job=\"statusservice\"}[5m]))) * 100",
+          "expr": "((sum(rate(status_requests_total{job=\"statusservice\",status=~\"5..\"}[5m])) or vector(0)) / sum(rate(status_requests_total{job=\"statusservice\"}[5m]))) * 100",
           "legendFormat": "StatusService error %"
         }
       ],
@@ -185,7 +185,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\",endpoint!~\"/health|/ready|/metrics\"}[5m])))",
           "legendFormat": "SecureShip p99"
         },
         {
@@ -195,7 +195,7 @@
         },
         {
           "datasource": { "type": "prometheus" },
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"secureship\",endpoint!~\"/health|/ready|/metrics\"}[5m])))",
           "legendFormat": "SecureShip p50"
         }
       ],

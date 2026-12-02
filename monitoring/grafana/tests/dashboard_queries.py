@@ -99,6 +99,72 @@ CASES = [
         },
         "expect": 0,
     },
+    # A healthy service has no error series at all, so a ratio whose numerator is
+    # "the errors" returns nothing and Grafana shows "No data": the panel looks
+    # broken exactly when everything works. Found on the local stack, 2 Dec 2026.
+    {
+        "name": "SecureShip error rate with no failures reads 0%, not no data",
+        "dashboard": "services_overview.json", "panel": "Error Rate (%)", "target": 0,
+        "series": {
+            'http_requests_total{job="secureship",method="GET",endpoint="/api/v1/ships",status_code="200"}': "0+90x30",
+        },
+        "expect": 0,
+    },
+    {
+        # The HighErrorRate alert leaves out probe endpoints (F09). The panel must
+        # show the number the alert fires on, or the on-call engineer sees 1% on
+        # the dashboard while Slack says 10%.
+        "name": "SecureShip error rate ignores health checks, as the alert does",
+        "dashboard": "services_overview.json", "panel": "Error Rate (%)", "target": 0,
+        "series": {
+            'http_requests_total{job="secureship",method="GET",endpoint="/api/v1/ships",status_code="200"}': "0+90x30",
+            'http_requests_total{job="secureship",method="GET",endpoint="/api/v1/ships",status_code="500"}': "0+10x30",
+            'http_requests_total{job="secureship",method="GET",endpoint="/health",status_code="200"}': "0+900x30",
+        },
+        "expect": 10,
+    },
+    {
+        # Same for latency: with 200 fast health checks and 1 slow user request a
+        # minute, a p99 over everything is the health checks' speed (under 0.5 s)
+        # while HighLatency, which leaves probes out, sees the user's 0.5-4 s.
+        "name": "SecureShip p99 latency ignores health checks, as the alert does",
+        "dashboard": "services_overview.json", "panel": "p99 Latency (seconds)", "target": 0,
+        "series": {
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/api/v1/ships",le="0.5"}': "0+0x30",
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/api/v1/ships",le="4"}': "0+1x30",
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/api/v1/ships",le="+Inf"}': "0+1x30",
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/health",le="0.5"}': "0+200x30",
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/health",le="4"}': "0+200x30",
+            'http_request_duration_seconds_bucket{job="secureship",method="GET",endpoint="/health",le="+Inf"}': "0+200x30",
+        },
+        # 0.5 + (4 - 0.5) * 0.99 = 3.965, inside the user's bucket; promtool compares
+        # exactly, so the value is written as IEEE arithmetic produces it.
+        "expect": 3.9650000000000003,
+    },
+    {
+        "name": "StatusService error rate with no failures reads 0%, not no data",
+        "dashboard": "services_overview.json", "panel": "Error Rate (%)", "target": 1,
+        "series": {
+            'status_requests_total{job="statusservice",endpoint="/status",status="200"}': "0+90x30",
+        },
+        "expect": 0,
+    },
+    {
+        "name": "LLM error rate with no failures reads 0%, not no data",
+        "dashboard": "llm_metrics.json", "panel": "LLM Error Rate", "target": 0,
+        "series": {
+            'llm_requests_total{job="ragservice",model="m",status="success"}': "0+90x30",
+        },
+        "expect": 0,
+    },
+    {
+        "name": "grounded rate with no grounded answers reads 0%, not no data",
+        "dashboard": "llm_metrics.json", "panel": "Grounded Response Rate", "target": 0,
+        "series": {
+            'rag_queries_total{job="ragservice",grounded="false"}': "0+20x30",
+        },
+        "expect": 0,
+    },
 ]
 
 

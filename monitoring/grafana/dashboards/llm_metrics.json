@@ -42,7 +42,7 @@
       "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
       "targets": [{
         "datasource": { "type": "prometheus" },
-        "expr": "(sum(rate(llm_requests_total{status=\"error\"}[10m])) / sum(rate(llm_requests_total[10m]))) * 100",
+        "expr": "((sum(rate(llm_requests_total{status=\"error\"}[10m])) or vector(0)) / sum(rate(llm_requests_total[10m]))) * 100",
         "legendFormat": "Error Rate %"
       }],
       "options": {
@@ -72,7 +72,7 @@
       "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
       "targets": [{
         "datasource": { "type": "prometheus" },
-        "expr": "(sum(rate(rag_queries_total{grounded=\"true\"}[10m])) / sum(rate(rag_queries_total[10m]))) * 100",
+        "expr": "((sum(rate(rag_queries_total{grounded=\"true\"}[10m])) or vector(0)) / sum(rate(rag_queries_total[10m]))) * 100",
         "legendFormat": "Grounded %"
       }],
       "options": {
