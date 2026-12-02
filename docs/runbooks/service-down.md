@@ -98,15 +98,18 @@ sudo git -C /opt/observeops log --oneline -3
 sudo docker logs <service_name> 2>&1 | head -20
 ```
 
-Roll back first, investigate later:
+Roll back first, investigate later. The deploy script keeps the last release that was
+healthy and restores it, images and configuration, then checks every service:
 
 ```bash
-# Get the previous image tag
-sudo docker images observeops/<service_name>
-
-# Roll back by tagging previous image as local and restarting
-sudo docker compose -f /opt/observeops/docker-compose.yml up -d <service_name>
+cd /opt/observeops && sudo -u ubuntu bash scripts/deploy.sh --rollback
+# exit 0: every service healthy on the previous release
+# exit 2: the rollback did not restore service; a human is needed
+# If the old images were pruned it pulls them, which needs an ECR login under 12 hours old.
 ```
+
+(Until December 2026 this step only re-ran `docker compose up`, which starts the tag that
+is already configured: it never selected an older release.)
 
 ### Root Cause D — Disk Full (ExitCode=1, "no space left on device")
 
@@ -163,7 +166,8 @@ If it crashes again immediately — you fixed the wrong thing. Go back to Step 2
 
 ```bash
 # Should return 1 within 30 seconds of service coming up
-curl -s "http://localhost:9090/api/v1/query?query=up{job='<service_name>'}" \
+curl -sG "http://localhost:9090/prometheus/api/v1/query" \
+  --data-urlencode 'query=up{job="<service_name>"}' \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['result'])"
 ```
 

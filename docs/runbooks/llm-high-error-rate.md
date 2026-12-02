@@ -30,14 +30,20 @@ curl -s -X POST http://localhost:8003/query \
 # Check ragservice logs for the actual error
 sudo docker logs ragservice --tail=50 2>&1 | grep -i "groq\|error\|exception\|llm"
 
-# Test Groq directly with the actual key
-sudo docker exec ragservice env | grep GROQ_API_KEY
-# Then test:
-curl -s -X POST https://api.groq.com/openai/v1/chat/completions \
-  -H "Authorization: Bearer <key_from_above>" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"llama-3.1-8b-instant","messages":[{"role":"user","content":"hi"}]}' \
-  | python3 -m json.tool | head -10
+# Test the key and the configured model from inside the service. The key never
+# appears on screen or in shell history. (This used to print the key, and to test
+# a hardcoded model the provider had already retired.)
+sudo docker exec ragservice python -c "
+import json, os, urllib.error, urllib.request
+model = os.environ.get('GROQ_MODEL') or 'openai/gpt-oss-20b'   # empty = the default in rag_pipeline.py
+req = urllib.request.Request('https://api.groq.com/openai/v1/models',
+                             headers={'Authorization': 'Bearer ' + os.environ.get('GROQ_API_KEY', '')})
+try:
+    ids = [m['id'] for m in json.load(urllib.request.urlopen(req, timeout=10))['data']]
+    print('key OK;', model, 'is offered' if model in ids else 'is NOT offered: set GROQ_MODEL to a listed model')
+except urllib.error.HTTPError as e:
+    print('HTTP', e.code)
+"
 ```
 
 | Groq response | Meaning |
@@ -57,11 +63,17 @@ curl -s -X POST https://api.groq.com/openai/v1/chat/completions \
 ```bash
 # Generate a new key at console.groq.com → API Keys → Create
 
-# Update on the EC2
-sudo sed -i "s|GROQ_API_KEY=.*|GROQ_API_KEY=<new_key>|" /opt/observeops/.env
+# 1. Parameter Store first: it is the source of truth. Every deploy rewrites .env from
+#    it, so a key changed only in .env is silently replaced by the old one at the next deploy.
+#    `read -rs` keeps the key off the screen and out of shell history.
+read -rs NEW_KEY
+MSYS_NO_PATHCONV=1 aws ssm put-parameter --overwrite --type SecureString \
+  --name /observeops/production/groq_api_key --value "$NEW_KEY"
 
-# Restart ragservice to pick up new key
-sudo docker compose -f /opt/observeops/docker-compose.yml up -d ragservice
+# 2. Then this server's .env, and recreate both services that use the key.
+sudo sed -i "s|^GROQ_API_KEY=.*|GROQ_API_KEY=${NEW_KEY}|" /opt/observeops/.env
+unset NEW_KEY
+sudo docker compose -f /opt/observeops/docker-compose.yml up -d --no-deps ragservice llm-alert-autopilot
 ```
 
 ### Root Cause B — Rate limit hit (429)
