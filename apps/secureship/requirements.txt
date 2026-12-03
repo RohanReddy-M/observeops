@@ -23,7 +23,7 @@ boto3==1.43.108
 # OpenTelemetry — distributed tracing
 opentelemetry-api==1.45.1
 opentelemetry-sdk==1.45.1
-opentelemetry-instrumentation-fastapi==0.66b1
+opentelemetry-instrumentation-fastapi==0.66b2
 opentelemetry-exporter-otlp-proto-grpc==1.45.1
 
 # Rate limiting — prevents a single client from exhausting the API
